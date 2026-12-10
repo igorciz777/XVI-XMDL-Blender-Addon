@@ -21,11 +21,22 @@ class XVI_Header(object):
         self.meshCount = br.readUInt()
 
         br.seek(4, 1)  # zeros
-        unknownSize = br.readUInt()
-        br.seek(unknownSize, 1)  # ???
+        self.unknownSize = br.readUInt()
+        # Identity index table (0, 1, 2, ...), its size locates the ACT array.
+        self.unknownWords = [br.readUInt() for _ in range(self.unknownSize // 4)]
+        br.seek(self.unknownSize % 4, 1)
 
+        # ACT records (48 bytes): +0 flags, +0xc first OBJ index, +0x10 OBJ count.
+        self.actorCount = self.unknownCount
+        self.actors = []
         for i in range(self.unknownCount):
-            br.seek(48, 1)  # ???
+            words = [br.readUInt() for _ in range(12)]
+            self.actors.append({
+                "flags": words[0],
+                "firstObj": words[3],
+                "objCount": words[4],
+                "word6": words[6],
+            })
 
 
 class XVI_meshHeader(object):
@@ -34,15 +45,22 @@ class XVI_meshHeader(object):
 
         self.submeshCount = 0
 
-        br.seek(4, 1)  # ???
-        self.id = br.readUInt()
-        br.seek(4, 1)  # ???
-        self.flag = br.readUShort()
+        # OBJ header (0x50 bytes). Field offsets verified against
+        # XVI_XMDL_F2::OBJ in the KB2 ELF (calcLocalObjMatrix).
+        self.flags = br.readUInt()  # +0x00: bit0 has parent, bit4 has geometry
+        self.id = br.readUInt()  # +0x04
+        br.seek(4, 1)  # +0x08
+        self.flag = br.readUShort()  # +0x0c: non-zero when geometry follows
 
-        br.seek(2, 1)  # ???
-        br.seek(16, 1)  # ???
+        br.seek(2, 1)  # +0x0e
+        self.parent = br.readUShort()  # +0x10: parent OBJ index (when bit0 set)
+        br.seek(14, 1)  # +0x12..0x1f
 
-        br.seek(48, 1)  # ???
+        self.translation = (br.readFloat(), br.readFloat(), br.readFloat(), br.readFloat())  # +0x20
+        self.rotation = (br.readFloat(), br.readFloat(), br.readFloat())  # +0x30 (radians)
+        br.seek(4, 1)  # +0x3c
+        self.scale = (br.readFloat(), br.readFloat(), br.readFloat())  # +0x40
+        br.seek(4, 1)  # +0x4c
 
         if self.flag != 0:
             br.seek(12, 1)  # ???
@@ -56,24 +74,31 @@ class XVI_subMeshHeader(object):
     def __init__(self, br, xmdl_version, norm_version):
         super().__init__()
 
-        # print(br.tell())
-        br.seek(16, 1)  # ???
+        # SFC header (0xa0 bytes). Field offsets verified against
+        # XVI_XMDL_F2::SFC in the KB2 ELF (buildSfcPacket/buildMatPacket).
+        self.flags = br.readUInt()  # +0x00: bit5 (0x20) = textured
+        br.seek(4, 1)  # +0x04
+        br.seek(4, 1)  # +0x08
+        texWord = br.readUInt()  # +0x0c: byte1 = texture group, u16 at +0x0e = texture index
+        self.texGroup = (texWord >> 8) & 0xFF
+        self.texIndex = (texWord >> 16) & 0xFFFF
         self.r, self.g, self.b, self.a = br.readFloat(), br.readFloat(), br.readFloat(), br.readFloat()
-        br.seek(16, 1)  # ???
-        br.seek(12, 1)  # ???
-        br.seek(4, 1)  # ???
+        br.seek(16, 1)  # +0x20 (second material colour)
+        br.seek(12, 1)  # +0x30
+        br.seek(4, 1)  # +0x3c
 
-        br.seek(48, 1)  # ???
+        br.seek(48, 1)  # +0x40
 
         if xmdl_version == "00.1" and norm_version == "00.1":
             br.seek(48, 1)  # ???
 
-        br.seek(4, 1)  # ???
-        self.chunkCount = br.readUInt()
-        br.seek(8, 1)  # ???
+        br.seek(4, 1)  # +0x70: total vertex count in this SFC
+        self.chunkCount = br.readUInt()  # +0x74
+        self.stripSize = br.readUInt()  # +0x78: strip data size in 16-byte units minus 1
+        br.seek(4, 1)  # +0x7c
 
-        br.seek(16, 1)  # ???
-        br.seek(16, 1)  # ???
+        self.bboxMin = tuple(br.readFloat() for _ in range(4))  # +0x80
+        self.bboxMax = tuple(br.readFloat() for _ in range(4))  # +0x90
 
 
 class XVI_chunk(object):
@@ -93,6 +118,7 @@ class XVI_chunk(object):
         self.chunkTexCoords = []
         self.chunkTexCoords2 = []
         self.chunkNormals = []
+        self.chunkColors = []
         self.chunkFaces = []
         self.chunkFacesDir = []
 
@@ -243,6 +269,7 @@ class XVI_chunk(object):
                     resetFlags = []
                     for i in range(NUM):
                         resetFlags.append([br.readUByte(), br.readUByte(), br.readUByte(), br.readUByte()])
+                        self.chunkColors.append([c / 0xFF for c in resetFlags[i]])
 
                     if resetFlags[0][0] == 1 and resetFlags[0][1] == 1 and resetFlags[0][2] == 1:
                         faceGenerationMethod3 = True
@@ -299,22 +326,37 @@ class XVI(object):
         self.texCoords = []
         self.texCoords2 = []
         self.normals = []
+        self.colors = []
         self.faces = []
         self.materials = []
+        self.objInfo = []
+        self.sfcInfo = []
 
         self.xvi_header = XVI_Header(br)
+        self.actors = self.xvi_header.actors
 
         for a in range(self.xvi_header.meshCount):  # self.ivx_header.meshCount
 
             print("mesh position " + str(a) + " : " + str(br.tell()))
             self.xvi_meshHeader = XVI_meshHeader(br)
+            self.objInfo.append({
+                "flags": self.xvi_meshHeader.flags,
+                "id": self.xvi_meshHeader.id,
+                "parent": self.xvi_meshHeader.parent,
+                "hasParent": bool(self.xvi_meshHeader.flags & 1),
+                "translation": self.xvi_meshHeader.translation,
+                "rotation": self.xvi_meshHeader.rotation,
+                "scale": self.xvi_meshHeader.scale,
+            })
 
             meshPositions = []
             meshTexCoords = []
             meshTexCoords2 = []
             meshNormals = []
+            meshColors = []
             meshFaces = []
             meshMaterials = []
+            meshSfcInfo = []
 
             # if a == 6:
             # print(self.ivx_meshHeader.submeshCount)
@@ -325,11 +367,19 @@ class XVI(object):
                 print("submesh position " + str(b) + " : " + str(br.tell()))
                 self.xvi_submeshHeader = XVI_subMeshHeader(br, self.xvi_header.xmdl_version,
                                                            self.xvi_header.norm_version)
+                meshSfcInfo.append({
+                    "flags": self.xvi_submeshHeader.flags,
+                    "texGroup": self.xvi_submeshHeader.texGroup,
+                    "texIndex": self.xvi_submeshHeader.texIndex,
+                    "bboxMin": self.xvi_submeshHeader.bboxMin,
+                    "bboxMax": self.xvi_submeshHeader.bboxMax,
+                })
 
                 subMeshPositions = []
                 subMeshTexCoords = []
                 subMeshTexCoords2 = []
                 subMeshNormals = []
+                subMeshColors = []
                 subMeshFaces = []
                 subMeshFacesDirection = []
 
@@ -364,6 +414,12 @@ class XVI(object):
                     else:
                         subMeshNormals.extend(xvi_chunk.chunkNormals)
 
+                    if not xvi_chunk.chunkColors:
+                        for i in range(xvi_chunk.count):
+                            subMeshColors.append([1, 1, 1, 1])
+                    else:
+                        subMeshColors.extend(xvi_chunk.chunkColors)
+
                     subMeshFaces.extend(xvi_chunk.chunkFaces)
                     subMeshFaces.append(65535)
 
@@ -377,6 +433,7 @@ class XVI(object):
                 meshTexCoords.append(subMeshTexCoords)
                 meshTexCoords2.append(subMeshTexCoords2)
                 meshNormals.append(subMeshNormals)
+                meshColors.append(subMeshColors)
                 meshFaces.append(StripToTriangle(subMeshFaces, subMeshFacesDirection))
                 meshMaterials.append([self.xvi_submeshHeader.r, self.xvi_submeshHeader.g, self.xvi_submeshHeader.b,
                                       self.xvi_submeshHeader.a])
@@ -385,7 +442,9 @@ class XVI(object):
             self.texCoords.append(meshTexCoords)
             self.texCoords2.append(meshTexCoords2)
             self.normals.append(meshNormals)
+            self.colors.append(meshColors)
             self.faces.append(meshFaces)
             self.materials.append(meshMaterials)
+            self.sfcInfo.append(meshSfcInfo)
 
             print("end : " + str(br.tell()))

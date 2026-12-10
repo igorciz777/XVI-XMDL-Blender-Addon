@@ -11,29 +11,97 @@ from .xvi import *
 from .mdl import *
 from .Utilities import *
 from .Blender import *
+from .container import parse_container
+from .tim2 import decode_tim2_pictures
 
 
-def build_xvi(data, filename):
+def make_image(decoded, name):
+    width, height, rgba = decoded
+    image = bpy.data.images.get(name)
+    if not image:
+        image = bpy.data.images.new(name, width, height, alpha=True)
+    # Blender image row 0 is the bottom row; TIM2 row 0 is the top row.
+    row = width * 4
+    flipped = b"".join(rgba[y * row:(y + 1) * row] for y in range(height - 1, -1, -1))
+    import array
+    image.pixels.foreach_set(array.array("f", (b / 255.0 for b in flipped)))
+    image.update()
+    return image
+
+
+def make_tim2_images(data_bytes, name):
+    """One Blender image per TIM2 picture (index-aligned, None entries kept)."""
+    pics = decode_tim2_pictures(data_bytes)
+    if not pics:
+        print("Unsupported TIM2 file:", name)
+    images = []
+    for pi, pic in enumerate(pics):
+        if pic:
+            images.append(make_image(pic, "%s_p%d" % (name, pi)))
+        else:
+            print("Unsupported TIM2 picture %d in %s" % (pi, name))
+            images.append(None)
+    return images
+
+
+def _obj_game_matrix(info):
+    from mathutils import Euler, Matrix
+    trans = info["translation"][:3]
+    rot = info["rotation"]
+    scale = info["scale"]
+    return (Matrix.Translation(trans)
+            @ Euler(rot, 'XYZ').to_matrix().to_4x4()
+            @ Matrix.Diagonal((scale[0], scale[1], scale[2], 1.0)))
+
+
+def build_xvi(data, filename, textures=None):
+    from mathutils import Matrix
+    textures = textures or {}
+    # Blender objects are rotated +90 deg about X relative to game space
+    # (see the mesh objects below); OBJ local matrices are conjugated by
+    # the same rotation so the parent chain matches the engine's.
+    conv = Matrix.Rotation(radians(90), 4, 'X')
+
     bpy.ops.object.empty_add(type='PLAIN_AXES')
     parent = bpy.context.active_object
     parent.empty_display_size = 0.1
     parent.name = filename
 
+    empties = []
     for mesh_xvi in range(len(data.positions)):  # len(data.positions)
 
         bpy.ops.object.empty_add(type='PLAIN_AXES')
         empty = bpy.context.active_object
         empty.empty_display_size = 0.1
         empty.name = "mesh_" + str(mesh_xvi)
-
         empty.parent = parent
+        empties.append(empty)
+
+        info = data.objInfo[mesh_xvi] if getattr(data, "objInfo", None) else None
+        if info:
+            local = conv @ _obj_game_matrix(info) @ conv.inverted()
+            loc, quat, scl = local.decompose()
+            empty.location = loc
+            empty.rotation_euler = quat.to_euler()
+            empty.scale = scl
+
+    for mesh_xvi, info in enumerate(getattr(data, "objInfo", []) or []):
+        if info.get("hasParent"):
+            p = info.get("parent", 0)
+            if 0 <= p < len(empties) and p != mesh_xvi:
+                empties[mesh_xvi].parent = empties[p]
+
+    for mesh_xvi in range(len(data.positions)):  # len(data.positions)
+        empty = empties[mesh_xvi]
 
         meshPositions = data.positions[mesh_xvi]
         meshTexCoords = data.texCoords[mesh_xvi]
         meshTexCoords2 = data.texCoords2[mesh_xvi]
         meshNormals = data.normals[mesh_xvi]
+        meshColors = data.colors[mesh_xvi] if getattr(data, "colors", None) else []
         meshFaces = data.faces[mesh_xvi]
         meshMaterials = data.materials[mesh_xvi]
+        meshSfcInfo = data.sfcInfo[mesh_xvi] if getattr(data, "sfcInfo", None) else []
 
         for submesh in range(len(meshPositions)):  # len(meshPositions)
 
@@ -52,8 +120,10 @@ def build_xvi(data, filename):
             subMeshTexCoords = meshTexCoords[submesh]
             subMeshTexCoords2 = meshTexCoords2[submesh]
             subMeshNormals = meshNormals[submesh]
+            subMeshColors = meshColors[submesh] if submesh < len(meshColors) else []
             subMeshFaces = meshFaces[submesh]
             subMeshMaterial = meshMaterials[submesh]
+            subMeshSfc = meshSfcInfo[submesh] if submesh < len(meshSfcInfo) else None
 
             vertexList = {}
             normals = []
@@ -91,8 +161,16 @@ def build_xvi(data, filename):
             bm.free()
 
             #mesh.use_auto_smooth = True
-            if normals:
-                mesh.normals_split_custom_set_from_vertices(normals)
+            if normals and any(any(abs(c) > 1e-6 for c in n) for n in normals):
+                clean = [Vector((n[0], n[1], n[2])) if not hasattr(n, "x") else n for n in normals]
+                clean = [n.normalized() if n.length > 1e-6 else Vector((0, 0, 1)) for n in clean]
+                mesh.normals_split_custom_set_from_vertices(clean)
+
+            if subMeshColors and len(subMeshColors) == len(subMeshPositions) \
+                    and hasattr(mesh, "color_attributes"):
+                layer = mesh.color_attributes.new(name="Col", type='BYTE_COLOR', domain='POINT')
+                for vi, col in enumerate(subMeshColors):
+                    layer.data[vi].color = col
 
             material = bpy.data.materials.get(empty.name + "_" + str(submesh))
             if not material:
@@ -104,6 +182,16 @@ def build_xvi(data, filename):
 
                 bsdf.inputs['Base Color'].default_value = (
                 subMeshMaterial[0], subMeshMaterial[1], subMeshMaterial[2], subMeshMaterial[3])
+
+                if subMeshSfc:
+                    material["xmdl_tex_group"] = subMeshSfc["texGroup"]
+                    material["xmdl_tex_index"] = subMeshSfc["texIndex"]
+                    image = textures.get((subMeshSfc["texGroup"], subMeshSfc["texIndex"])) \
+                        if subMeshSfc["flags"] & 0x20 else None
+                    if image:
+                        tex_node = material.node_tree.nodes.new('ShaderNodeTexImage')
+                        tex_node.image = image
+                        material.node_tree.links.new(bsdf.inputs['Base Color'], tex_node.outputs['Color'])
 
             mesh.materials.append(material)
 
@@ -250,7 +338,34 @@ def build_mdl(data, filename):
         mesh.materials.append(material)
 
 
+def import_container(raw, filename, game_face_generation):
+    """KB2 .dat container: import every 0IVX model subfile, decode TIM2
+    subfiles to images (one per picture), and link them to materials by
+    SFC texture group/index. Group is the TIM2 ordinal in the container
+    and index is the picture within that TIM2 (fits 99.9% of KB2 SFCs);
+    a cumulative (0, global picture index) fallback is registered for
+    the remaining course-style containers."""
+    import io
+    subs = parse_container(raw) or []
+    textures = {}
+    tim2_ordinal = 0
+    cumulative = 0
+    for si, sub in enumerate(subs):
+        if sub[:4] == b"TIM2":
+            for pi, image in enumerate(make_tim2_images(sub, "%s_sub%d" % (filename, si))):
+                if image:
+                    textures[(tim2_ordinal, pi)] = image
+                    textures.setdefault((0, cumulative), image)
+                cumulative += 1
+            tim2_ordinal += 1
+    for si, sub in enumerate(subs):
+        if sub[:4] == b"0IVX":
+            xvi = XVI(BinaryReader(io.BytesIO(sub)), game_face_generation)
+            build_xvi(xvi, "%s_sub%d" % (filename, si), textures)
+
+
 def main(filepath, files, clear_scene, game_face_generation):
+    import io
     if clear_scene:
         clearScene()
 
@@ -260,17 +375,20 @@ def main(filepath, files, clear_scene, game_face_generation):
 
         path_to_file = (os.path.join(folder, j.name))
 
-        f = open(path_to_file, "rb")
-        br = BinaryReader(f)
+        with open(path_to_file, "rb") as f:
+            raw = f.read()
 
-        header = br.bytesToString(br.readBytes(4)).replace("\0", "")
-        br.seek(0, 0)
+        filename = os.path.basename(path_to_file)
+        header = raw[:4]
 
-        filename = path_to_file.split("\\")[-1]
-
-        if header == "0IVX":
-            xvi = XVI(br, game_face_generation)
+        subs = parse_container(raw)
+        if subs is not None and any(s[:4] in (b"0IVX", b"TIM2") for s in subs):
+            import_container(raw, filename, game_face_generation)
+        elif header == b"0IVX":
+            xvi = XVI(BinaryReader(io.BytesIO(raw)), game_face_generation)
             build_xvi(xvi, filename)
+        elif header == b"TIM2":
+            make_tim2_images(raw, filename)
         else:
-            mdl = MDL(br)
+            mdl = MDL(BinaryReader(io.BytesIO(raw)))
             build_mdl(mdl, filename)
