@@ -24,10 +24,12 @@ class ImportXVI(Operator, ImportHelper):
     bl_label = "Import XVI model data"
 
     filename_ext = ""
-    filter_glob: StringProperty(default="*", options={'HIDDEN'}, maxlen=255, )
+    filter_glob: StringProperty(default="*.xvi;*.dat", options={'HIDDEN'}, maxlen=255)
 
-    # Selected files
-    files: CollectionProperty(type=bpy.types.PropertyGroup)
+    # Selected files. Must be OperatorFileListElement (its .name is writable);
+    # a generic PropertyGroup's .name is read-only, so the file browser could
+    # never store the filename and imports hit a directory path.
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement)
 
     clear_scene: BoolProperty(
         name="Clear scene",

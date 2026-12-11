@@ -226,18 +226,15 @@ def _game_local_matrix(obj, conv):
 
 
 def _corner_normals(mesh):
-    """Per-loop normals if custom normals are present, else None."""
-    try:
-        attr = mesh.attributes.get("custom_normal") if hasattr(mesh, "attributes") else None
-        if attr is not None:
-            return [tuple(d.vector) for d in attr.data]
-    except Exception:
-        pass
-    if hasattr(mesh, "loop_normals"):
-        try:
-            return [tuple(n) for n in mesh.loop_normals]
-        except Exception:
-            pass
+    """Per-loop normals. `loop_normals` was renamed `corner_normals` in 4.1+,
+    so read whichever this Blender exposes."""
+    for name in ("corner_normals", "loop_normals"):
+        coll = getattr(mesh, name, None)
+        if coll is not None:
+            try:
+                return [tuple(n.vector) if hasattr(n, "vector") else tuple(n) for n in coll]
+            except Exception:
+                pass
     return None
 
 

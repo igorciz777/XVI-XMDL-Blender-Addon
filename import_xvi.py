@@ -109,10 +109,7 @@ def build_xvi(data, filename, textures=None):
             obj = bpy.data.objects.new(str(empty.name + "_" + str(submesh)), mesh)
             obj.rotation_euler = (radians(90), 0, 0)
 
-            if bpy.app.version >= (2, 80, 0):
-                empty.users_collection[0].objects.link(obj)
-            else:
-                empty.users_collection[0].objects.link(obj)
+            empty.users_collection[0].objects.link(obj)
 
             obj.parent = empty
 
@@ -160,7 +157,6 @@ def build_xvi(data, filename, textures=None):
             bm.to_mesh(mesh)
             bm.free()
 
-            #mesh.use_auto_smooth = True
             if normals and any(any(abs(c) > 1e-6 for c in n) for n in normals):
                 clean = [Vector((n[0], n[1], n[2])) if not hasattr(n, "x") else n for n in normals]
                 clean = [n.normalized() if n.length > 1e-6 else Vector((0, 0, 1)) for n in clean]
@@ -228,10 +224,7 @@ def build_mdl(data, filename):
         mesh = bpy.data.meshes.new(str(empty.name))
         obj = bpy.data.objects.new(str(empty.name), mesh)
 
-        if bpy.app.version >= (2, 80, 0):
-            empty.users_collection[0].objects.link(obj)
-        else:
-            empty.users_collection[0].objects.link(obj)
+        empty.users_collection[0].objects.link(obj)
 
         obj.parent = empty
 
@@ -327,7 +320,6 @@ def build_mdl(data, filename):
         bm.to_mesh(mesh)
         bm.free()
 
-        #mesh.use_auto_smooth = True
         if normals:
             mesh.normals_split_custom_set_from_vertices(normals)
 
@@ -369,12 +361,18 @@ def main(filepath, files, clear_scene, game_face_generation):
     if clear_scene:
         clearScene()
 
-    folder = (os.path.dirname(filepath))
+    folder = os.path.dirname(filepath)
 
-    for i, j in enumerate(files):
+    # Safety net: if the file browser left a name empty, use filepath directly
+    # so we never try to open the containing directory.
+    paths = []
+    for j in files:
+        name = j.name
+        paths.append(os.path.join(folder, name) if name else filepath)
+    if not paths:
+        paths.append(filepath)
 
-        path_to_file = (os.path.join(folder, j.name))
-
+    for path_to_file in paths:
         with open(path_to_file, "rb") as f:
             raw = f.read()
 
