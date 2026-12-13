@@ -1,8 +1,8 @@
-from .Utilities import *
-from mathutils import *
-
 import struct
-import numpy as np
+
+from mathutils import Vector
+
+from .utilities.functions import strip_to_triangle
 
 class MDL_Header(object):
     def __init__(self, br):
@@ -353,7 +353,7 @@ class MDL(object):
             self.texCoordsXYScaled.append(Mesh_TexCoordsXYScaled)
 
             self.normals.append(Mesh_Normals)
-            self.faces.append(StripToTriangle(MeshFaces, MeshFacesDirection))
+            self.faces.append(strip_to_triangle(MeshFaces, MeshFacesDirection))
 
         print("end : " + str(br.tell()))
 

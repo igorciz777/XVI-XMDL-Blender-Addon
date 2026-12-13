@@ -1,18 +1,40 @@
-import bpy
-import bmesh
-
-import gzip
 import os
 import struct
+from math import radians
 
-from math import *
+import bpy
+import bmesh
+from mathutils import Euler, Matrix, Vector
 
-from .xvi import *
-from .mdl import *
-from .Utilities import *
-from .Blender import *
 from .container import parse_container
-from .tim2 import decode_tim2_pictures
+from .mdl import MDL
+from .tim2 import clamp_u_transform, clamp_v_transform, decode_pictures, gs_uv_transform, is_picture_stream, picture_headers_any
+from .utilities.binary_reader import BinaryReader
+from .xvi import XVI
+
+
+def _new_empty(name):
+    """Empty object linked to the scene collection. Data-API creation
+    instead of bpy.ops.object.empty_add: no selection/active-object or
+    undo side effects, and it works in background mode."""
+    obj = bpy.data.objects.new(name, None)
+    obj.empty_display_type = 'PLAIN_AXES'
+    obj.empty_display_size = 0.1
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def _clear_scene():
+    # list() copies: removing while iterating a bpy.data collection skips
+    # entries (or errors), so snapshot first.
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for material in list(bpy.data.materials):
+        bpy.data.materials.remove(material)
+    for texture in list(bpy.data.textures):
+        bpy.data.textures.remove(texture)
+    for image in list(bpy.data.images):
+        bpy.data.images.remove(image)
 
 
 def make_image(decoded, name):
@@ -30,8 +52,9 @@ def make_image(decoded, name):
 
 
 def make_tim2_images(data_bytes, name):
-    """One Blender image per TIM2 picture (index-aligned, None entries kept)."""
-    pics = decode_tim2_pictures(data_bytes)
+    """One Blender image per TIM2 picture (index-aligned, None entries kept).
+    Handles both TIM2 files and KB3 bare picture streams."""
+    pics = decode_pictures(data_bytes)
     if not pics:
         print("Unsupported TIM2 file:", name)
     images = []
@@ -44,8 +67,25 @@ def make_tim2_images(data_bytes, name):
     return images
 
 
+def _stash_tim2_props(images, data_bytes):
+    """Record each picture's GS format and TEX0 on its image, so export can
+    re-encode the picture in its original format. TEX0 rides in a custom
+    property (the game reallocates TBP0/CBP on load, so this is fidelity,
+    not a requirement); TEX1/GS words are constant across Genki files and
+    are synthesized by the encoder instead of stashed."""
+    for img, hdr in zip(images, picture_headers_any(data_bytes)):
+        if not img:
+            continue
+        img.xmdl_psm = hdr["psm"]
+        # TEX0 as a hex string: Blender custom-property ints are C int
+        # (32-bit) and overflow on real TEX0 values (~1e13). Export parses
+        # the string back (and still accepts legacy int values).
+        img["xmdl_tex0"] = "%016x" % hdr["tex0"]
+        img["xmdl_pic_w"] = hdr["width"]
+        img["xmdl_pic_h"] = hdr["height"]
+
+
 def _obj_game_matrix(info):
-    from mathutils import Euler, Matrix
     trans = info["translation"][:3]
     rot = info["rotation"]
     scale = info["scale"]
@@ -55,25 +95,18 @@ def _obj_game_matrix(info):
 
 
 def build_xvi(data, filename, textures=None):
-    from mathutils import Matrix
     textures = textures or {}
     # Blender objects are rotated +90 deg about X relative to game space
     # (see the mesh objects below); OBJ local matrices are conjugated by
     # the same rotation so the parent chain matches the engine's.
     conv = Matrix.Rotation(radians(90), 4, 'X')
 
-    bpy.ops.object.empty_add(type='PLAIN_AXES')
-    parent = bpy.context.active_object
-    parent.empty_display_size = 0.1
-    parent.name = filename
+    parent = _new_empty(filename)
 
     empties = []
     for mesh_xvi in range(len(data.positions)):  # len(data.positions)
 
-        bpy.ops.object.empty_add(type='PLAIN_AXES')
-        empty = bpy.context.active_object
-        empty.empty_display_size = 0.1
-        empty.name = "mesh_" + str(mesh_xvi)
+        empty = _new_empty("mesh_" + str(mesh_xvi))
         empty.parent = parent
         empties.append(empty)
 
@@ -84,6 +117,14 @@ def build_xvi(data, filename, textures=None):
             empty.location = loc
             empty.rotation_euler = quat.to_euler()
             empty.scale = scl
+            # Parser dropped implausible rotation components (KB3 popup
+            # degree angles); stash the raw floats (hex, like xmdl_tex0)
+            # so a KB3 export restores them instead of writing zeros.
+            raw_rot = info.get("rotationRaw")
+            if raw_rot and tuple(raw_rot) != tuple(info["rotation"]):
+                empty["xmdl_raw_rotation"] = ",".join(
+                    "%08x" % struct.unpack("<I", struct.pack("<f", r))[0]
+                    for r in raw_rot)
 
     for mesh_xvi, info in enumerate(getattr(data, "objInfo", []) or []):
         if info.get("hasParent"):
@@ -109,7 +150,7 @@ def build_xvi(data, filename, textures=None):
             obj = bpy.data.objects.new(str(empty.name + "_" + str(submesh)), mesh)
             obj.rotation_euler = (radians(90), 0, 0)
 
-            empty.users_collection[0].objects.link(obj)
+            bpy.context.scene.collection.objects.link(obj)
 
             obj.parent = empty
 
@@ -148,11 +189,40 @@ def build_xvi(data, filename, textures=None):
                 except:
                     pass
 
-            # Set uv
+            # Set uv. File UVs are normalized to the pow2 GS buffer, not
+            # the picture (see tim2.gs_uv_transform); rescale to picture
+            # space for textured SFCs whose image is in the container.
+            uv_sx, uv_sy, uv_ox, uv_oy = 1.0, 1.0, 0.0, 0.0
+            uv_clamped = False
+            uv_clampu = None
+            if subMeshSfc is not None and subMeshSfc.get("textured"):
+                _img = textures.get((subMeshSfc["texGroup"], subMeshSfc["texIndex"]))
+                if _img is not None and _img.size[0] and _img.size[1]:
+                    _tex0 = _img.get("xmdl_tex0")
+                    try:
+                        _tex0 = int(_tex0, 16) if isinstance(_tex0, str) else int(_tex0 or 0)
+                    except (TypeError, ValueError):
+                        _tex0 = 0
+                    uv_sx, uv_sy, uv_ox, uv_oy = gs_uv_transform(
+                        _tex0, _img.size[0], _img.size[1])
+                    # Per-SFC GS CLAMP window (words 20/21) overrides the
+                    # V transform when its height equals the picture
+                    # height (TXR3 light parts; see tim2.clamp_v_transform).
+                    _words = subMeshSfc.get("headerWords") or []
+                    if len(_words) >= 22 and not subMeshSfc.get("isKb3"):
+                        _clamp = clamp_v_transform(_words[20], _words[21], _img.size[1])
+                        if _clamp is not None:
+                            uv_sy, uv_oy = _clamp
+                            uv_clamped = True
+                        uv_clampu = clamp_u_transform(
+                            _words[20], _words[21], _img.size[0])
+                        if uv_clampu is not None:
+                            uv_sx, uv_ox = uv_clampu
             for f in bm.faces:
                 uv_layer1 = bm.loops.layers.uv.verify()
                 for l in f.loops:
-                    l[uv_layer1].uv = [subMeshTexCoords[l.vert.index][0], 1 - subMeshTexCoords[l.vert.index][1]]
+                    l[uv_layer1].uv = [(subMeshTexCoords[l.vert.index][0] - uv_ox) * uv_sx,
+                                       1 - (subMeshTexCoords[l.vert.index][1] - uv_oy) * uv_sy]
 
             bm.to_mesh(mesh)
             bm.free()
@@ -172,39 +242,72 @@ def build_xvi(data, filename, textures=None):
             if not material:
                 material = bpy.data.materials.new(empty.name + "_" + str(submesh))
 
-                material.use_nodes = True
-
-                bsdf = material.node_tree.nodes["Principled BSDF"]
-
-                bsdf.inputs['Base Color'].default_value = (
-                subMeshMaterial[0], subMeshMaterial[1], subMeshMaterial[2], subMeshMaterial[3])
+                # Blender 5.0+: materials.new() creates a node tree with a
+                # Principled BSDF; material.use_nodes is deprecated/no-op.
+                bsdf = None
+                if material.node_tree:
+                    bsdf = next((n for n in material.node_tree.nodes
+                                 if n.type == 'BSDF_PRINCIPLED'), None)
+                if bsdf:
+                    bsdf.inputs['Base Color'].default_value = (
+                        subMeshMaterial[0], subMeshMaterial[1], subMeshMaterial[2], subMeshMaterial[3])
 
                 if subMeshSfc:
-                    material["xmdl_tex_group"] = subMeshSfc["texGroup"]
-                    material["xmdl_tex_index"] = subMeshSfc["texIndex"]
+                    material.xmdl_tex_group = subMeshSfc["texGroup"]
+                    material.xmdl_tex_index = subMeshSfc["texIndex"]
+                    if uv_clamped:
+                        # Export inverts this per-SFC CLAMP V transform.
+                        material["xmdl_uv_sy"] = uv_sy
+                        material["xmdl_uv_oy"] = uv_oy
+                    if uv_clampu is not None:
+                        material["xmdl_uv_sx"] = uv_sx
+                        material["xmdl_uv_ox"] = uv_ox
                     image = textures.get((subMeshSfc["texGroup"], subMeshSfc["texIndex"])) \
-                        if subMeshSfc["flags"] & 0x20 else None
-                    if image:
+                        if subMeshSfc.get("textured", bool(subMeshSfc["flags"] & 0x20)) else None
+                    if image and bsdf:
                         tex_node = material.node_tree.nodes.new('ShaderNodeTexImage')
                         tex_node.image = image
                         material.node_tree.links.new(bsdf.inputs['Base Color'], tex_node.outputs['Color'])
+
+            # Remember which attribute packets the source chunks carried and
+            # the SFC header template words, for a 1:1 export. The parser
+            # fills missing uv/normal/color data with placeholders
+            # ([0,0,0] 3-tuples, zero normals, [1,1,1,1] colors), which is
+            # how absence is detected here.
+            if subMeshSfc is not None:
+                mask = 0
+                if any(len(uv) == 2 for uv in subMeshTexCoords):
+                    mask |= 1
+                if any(any(abs(c) > 1e-6 for c in n) for n in subMeshNormals):
+                    mask |= 2
+                if any(list(c) != [1, 1, 1, 1] for c in subMeshColors):
+                    mask |= 4
+                material.xmdl_packet_mask = mask
+                words = subMeshSfc.get("headerWords")
+                if words:
+                    template = (
+                        words[0], words[1], words[15], words[16], words[18],
+                        words[20], words[21], words[22], words[26])
+                    # IntVectorProperty elements are signed 32-bit; skip
+                    # templates with high-bit words (export synthesizes then).
+                    if all(w <= 0x7FFFFFFF for w in template):
+                        material.xmdl_sfc_template = template
+                    if len(words) >= 44:
+                        full = tuple(words[:44])
+                        if all(w <= 0x7FFFFFFF for w in full):
+                            material.xmdl_sfc_words = full[:32]
+                            material.xmdl_sfc_words_b = full[32:]
 
             mesh.materials.append(material)
 
 
 def build_mdl(data, filename):
-    bpy.ops.object.empty_add(type='PLAIN_AXES')
-    parent = bpy.context.active_object
-    parent.empty_display_size = 0.1
-    parent.name = filename
+    parent = _new_empty(filename)
     parent.rotation_euler = (radians(90), 0, 0)
 
     for mesh_xvi in range(len(data.positions)):  # len(data.positions)
 
-        bpy.ops.object.empty_add(type='PLAIN_AXES')
-        empty = bpy.context.active_object
-        empty.empty_display_size = 0.1
-        empty.name = "mesh_" + str(mesh_xvi)
+        empty = _new_empty("mesh_" + str(mesh_xvi))
 
         empty.parent = parent
 
@@ -224,7 +327,7 @@ def build_mdl(data, filename):
         mesh = bpy.data.meshes.new(str(empty.name))
         obj = bpy.data.objects.new(str(empty.name), mesh)
 
-        empty.users_collection[0].objects.link(obj)
+        bpy.context.scene.collection.objects.link(obj)
 
         obj.parent = empty
 
@@ -331,35 +434,73 @@ def build_mdl(data, filename):
 
 
 def import_container(raw, filename, game_face_generation):
-    """KB2 .dat container: import every 0IVX model subfile, decode TIM2
-    subfiles to images (one per picture), and link them to materials by
-    SFC texture group/index. Group is the TIM2 ordinal in the container
-    and index is the picture within that TIM2 (fits 99.9% of KB2 SFCs);
-    a cumulative (0, global picture index) fallback is registered for
-    the remaining course-style containers."""
+    """KB2/KB1/RBC1/KB3 .dat container: import every 0IVX model subfile,
+    decode TIM2 subfiles to images (one per picture), and link them to
+    materials by SFC texture group/index. Group registration differs by
+    game (see container.texture_group_mode): KB2/RBC1 use the TIM2
+    ordinal (0-based, plus a cumulative (0, global index) fallback for
+    course-style containers); KB1 uses ordinal+1 with group 0 left
+    unregistered (colour only); KB3 bare picture streams are group 1."""
     import io
+    from .container import texture_group_mode
     subs = parse_container(raw) or []
+    # Parse models first so the texture-group mode can be detected from
+    # the SFC group range before registering any images.
+    models = []
+    max_group = 0
+    for si, sub in enumerate(subs):
+        if sub[:4] == b"0IVX":
+            xvi = XVI(BinaryReader(io.BytesIO(sub)), game_face_generation)
+            models.append((si, xvi))
+            for mm in xvi.sfcInfo:
+                for sf in mm:
+                    if sf["textured"]:
+                        max_group = max(max_group, sf["texGroup"])
+    has_bare = any(s[:4] != b"TIM2" and is_picture_stream(s) for s in subs)
+    mode = "bare" if has_bare else texture_group_mode(subs, max_group)
     textures = {}
     tim2_ordinal = 0
     cumulative = 0
     for si, sub in enumerate(subs):
-        if sub[:4] == b"TIM2":
-            for pi, image in enumerate(make_tim2_images(sub, "%s_sub%d" % (filename, si))):
+        if sub[:4] == b"TIM2" or is_picture_stream(sub):
+            tim2_images = make_tim2_images(sub, "%s_sub%d" % (filename, si))
+            _stash_tim2_props(tim2_images, sub)
+            # KB3 bare picture streams are texture group 1 (the car's own
+            # pictures); group 0 references shared/boot textures that are
+            # not in the container, so no (0, ...) fallback is registered
+            # for them (their parts keep material colour only).
+            bare = sub[:4] != b"TIM2"
+            if mode == "subfile":
+                group = tim2_ordinal + 1
+            else:
+                group = 1 if bare else tim2_ordinal
+            for pi, image in enumerate(tim2_images):
                 if image:
-                    textures[(tim2_ordinal, pi)] = image
-                    textures.setdefault((0, cumulative), image)
+                    textures[(group, pi)] = image
+                    if not bare and mode == "ordinal":
+                        textures.setdefault((0, cumulative), image)
                 cumulative += 1
             tim2_ordinal += 1
-    for si, sub in enumerate(subs):
-        if sub[:4] == b"0IVX":
-            xvi = XVI(BinaryReader(io.BytesIO(sub)), game_face_generation)
-            build_xvi(xvi, "%s_sub%d" % (filename, si), textures)
+    # Subfile template for a faithful wrapped export (see
+    # export_xvi._wrap_with_template): exotic non-model/non-texture
+    # subfiles (Racing Battle's 112-byte tables, zero pads) round-trip
+    # verbatim at their original slots.
+    template = ",".join(
+        "M" if sub[:4] == b"0IVX"
+        else "T" if (sub[:4] == b"TIM2" or is_picture_stream(sub))
+        else "X" + sub.hex() for sub in subs)
+    for si, xvi in models:
+        root_name = "%s_sub%d" % (filename, si)
+        build_xvi(xvi, root_name, textures)
+        root = bpy.data.objects.get(root_name)
+        if root is not None and (",X" in template or template.startswith("X")):
+            root["xvi_sub_template"] = template
 
 
 def main(filepath, files, clear_scene, game_face_generation):
     import io
     if clear_scene:
-        clearScene()
+        _clear_scene()
 
     folder = os.path.dirname(filepath)
 
@@ -385,8 +526,8 @@ def main(filepath, files, clear_scene, game_face_generation):
         elif header == b"0IVX":
             xvi = XVI(BinaryReader(io.BytesIO(raw)), game_face_generation)
             build_xvi(xvi, filename)
-        elif header == b"TIM2":
-            make_tim2_images(raw, filename)
+        elif header == b"TIM2" or is_picture_stream(raw):
+            _stash_tim2_props(make_tim2_images(raw, filename), raw)
         else:
             mdl = MDL(BinaryReader(io.BytesIO(raw)))
             build_mdl(mdl, filename)

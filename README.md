@@ -4,6 +4,13 @@ An addon for Blender to import XVI models found in PS2 games made by Genki
 
 [Thanks to GreenTrafficLight for the original TXR Blender Addon](https://github.com/GreenTrafficLight/Tokyo-Xtreme-Racer-Blender-Addon)
 
+## Installation
+
+Requires Blender 5.0 or newer. Install as an extension: build a zip with
+`blender --command extension build` in this folder (or zip the folder
+contents, including `blender_manifest.toml`, yourself), then use
+Preferences > Get Extensions > Install from Disk.
+
 ## Kaido Battle 2 (PS2) support
 
 KB2 models ship inside **`.dat` containers** (`BUILD_OUT/*.dat`): a u32
@@ -23,6 +30,61 @@ now opens those containers directly:
   the parent-OBJ chain (flag bit 0, parent index at +0x10) are applied.
 
 Standalone `.xvi`, `.tm2` and legacy `.mdl` files keep working as before.
+
+## Kaido Battle 1 / TXR Drift support
+
+KB1 car dats keep the KB2 layout (versions, 160-byte SFC headers, `0x64`/`0x6D`
+packets, texword at `+0xc`) but register container textures differently:
+group = TIM2 ordinal + 1 (equivalently the container subfile index), and
+group 0 is never assigned from the car dat (shared/runtime textures — those
+parts import with material colour only). Strips carry no ADC joins, so
+import with **Post Kaido Battle 2 Face Generation OFF**. Export with
+**Target game = Kaido Battle 1 / TXR Drift** (KB2 packets, groups 1..N
+TIM2s, no trailing zero subfile). The importer detects KB1-style containers
+by `max(texGroup) == number of TIM2 subfiles` (`container.texture_group_mode`).
+
+## Tokyo Xtreme Racer 3 support
+
+TXR3 car dats use KB2 versions/headers/packets (with TXR3 VU slot
+immediates 4/5/6) and a single TIM2 subfile whose pictures are addressed
+by global index (texture group always 0). Light-part SFCs additionally
+carry a GS CLAMP V window (SFC words 20/21) offset inside a taller buffer
+(e.g. a 16px lamp picture in a 64px buffer at row 48) — the importer
+applies that window (`tim2.clamp_v_transform`) and stamps it on the
+material for export inversion. Strips carry no ADC joins, so import with
+**Post Kaido Battle 2 Face Generation OFF** (join triangles remain, as in
+KB1). Export with **Target game = Tokyo Xtreme Racer 3**.
+
+## Kaido Battle 3 / TXR Drift 2 support
+
+KB3 (JP) / Kaido Racer 2 (EU) / TXR Drift 2 (US) car dats use the all-`00.1`
+layout: 208-byte SFC headers, textures as a bare picture stream (no TIM2
+global header), and triangle strips glued across pieces with PS2 ADC flags
+in the Y-coordinate LSB of each vertex (or in the `0x62` strip-flag byte for
+meshes without normals).
+
+- Import KB3 dats with **Post Kaido Battle 2 Face Generation** enabled —
+  strip joins are then removed exactly as the game skips ADC triangles.
+- Export with **Target game = Kaido Battle 3 / Drift 2** and a wrapped
+  container: emits the all-`00.1` layout (short-UV / byte-normal packets,
+  Y-LSB cleared, raw picture-stream textures). The 8 LOD dats of a car are
+  consecutive archive entries; export replaces one LOD dat at a time.
+
+## Racing Battle C1 GP support
+
+Racing Battle C1 GP (JP) car dats keep the KB2 layout (all-`00.1`/`00.2`
+versions, 160-byte SFC headers, texword at `+0xc`, per-group TIM2 files)
+but use post-KB2 strip packets (`0x65` s16 UVs, `0x6A` s8 normals, `0x62`
+all-`0xFF` strip flags) with ADC joins in the Y-coordinate LSB, exactly
+like KB3. Car containers also carry three 112-byte non-texture subfiles
+between the model and its TIM2s; their semantics are unknown, so they are
+preserved verbatim on export (stashed as an `xvi_sub_template` property on
+the import root empty).
+
+- Import with **Post Kaido Battle 2 Face Generation** enabled.
+- Export with **Target game = Racing Battle C1 GP** and a wrapped
+  container: emits the KB2 header/TIM2 layout with RBC1 packets, Y-LSB
+  cleared (exported strips are separate chunks, so no ADC joins).
 
 ### XMDL_F2 layout (from SLKA_251.46 decompilation)
 
@@ -52,12 +114,16 @@ File > Export > Genki XVI model file (.xvi/.dat):
 - Mesh objects (plus EMPTY/MESH ancestors, or the selected subtree) become
   OBJs under a single ACT; each material slot becomes an SFC with greedy
   triangle strips (≤50 verts, winding sign in the 0x6C packet).
-- “Wrap in KB2 .dat container” writes a `.dat` container around the `0IVX`
-  subfile. Repacking into `BUILD.DAT`/`BUILD.TOC` is not handled.
-- Material texture group/index round-trip via the `xmdl_tex_group` /
-  `xmdl_tex_index` material custom properties set on import. Image textures
-  themselves are not re-encoded to TIM2 on export, and imported TIM2
-  pictures are not embedded in exported `.dat` containers.
+- “Wrap in KB2 .dat container” writes a `.dat` container holding the `0IVX`
+  model plus TIM2 subfiles re-encoded from the materials' image textures
+  (grouped by texture group, ordered by picture index, in each picture's
+  source GS format; unassigned slots are filled with 1x1 dummies). Repacking
+  into `BUILD.DAT`/`BUILD.TOC` is not handled.
+- Material texture group/index round-trip via the typed `xmdl_tex_group` /
+  `xmdl_tex_index` material properties set on import. SFC header template
+  words and attribute-packet presence are likewise stashed on materials at
+  import and reused on export, so an unedited import/export cycle aims for
+  a load-identical file (the game normalizes some header words on load).
 
 Verified by round-trip tests (`tests/test_kb2.py`, plus headless-Blender
 import → export → re-import on KB2 car files: identical vertex/polygon

@@ -28,6 +28,39 @@ def parse_container(data):
             for i in range(count)]
 
 
+def texture_group_mode(subs, max_group):
+    """How SFC texture group numbers map to TIM2 subfiles in a container.
+
+    KB2/RBC1 register each TIM2 subfile at group = its ordinal among
+    TIM2 subfiles (0-based), so the maximum group in use is at most
+    tim2_count-1. Kaido Battle 1 registers them at group = ordinal+1
+    (equivalently the container subfile index when TIM2s are packed
+    directly after the model; verified in SLPM_652.46's
+    getTextureEnv(u8@SFC+0xd, u16@SFC+0xe) slot lookup plus the
+    per-picture UV/artwork correspondence on SLUS_212.36 entry 4999),
+    so group 0 is never assigned from the car dat (shared/runtime
+    textures, colour only) and max_group == tim2_count. Containers
+    without TIM2 subfiles (KB3 bare picture streams) are "bare"."""
+    tim2_count = sum(1 for s in subs if s[:4] == b"TIM2")
+    if tim2_count == 0:
+        return "bare"
+    if max_group == tim2_count:
+        return "subfile"
+    return "ordinal"
+
+
+# Scan basis (2026-12, header-only walk of both dump sets, car-like dats =
+# single model subfile >100KB with TIM2 subs): KB2 1164 cars never reach
+# max_group == tim2_count (1163 sit at count-1); KB1's 661 split into 609
+# subfile-class cars at max == count and 52 all-group-0 dats (e.g. entries
+# 5474+, single TIM2, every textured SFC group 0) that read as ordinal.
+# The rule above separates the two classes on every scanned car; its known
+# limit is a hypothetical KB1 car whose highest TIM2 no textured SFC
+# references (max == count-1 with group 0 present) — no such file exists in
+# the dumps, and a min-group signal was rejected (14 KB2 cars have
+# min_group >= 1, 3 of them without the usual trailing zero subfile).
+
+
 def build_container(subfiles):
     """Pack subfiles into a KB2 .dat container (16-byte aligned)."""
     count = len(subfiles)

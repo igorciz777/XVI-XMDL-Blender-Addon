@@ -13,8 +13,14 @@ import struct
 # Packet opcodes (see xvi.py XVI_chunk)
 CMD_1 = 0x01
 CMD_TEXCOORD_F = 0x64
+CMD_TEXCOORD_S16 = 0x65
+# KB3 (all-00.1) UVs: s16 pairs x4 (x8-scaled + normalized). Same tag as
+# the s16 normals packet in 00.2 files; the version strings disambiguate.
+CMD_TEXCOORD_S16X4 = 0x6D
 CMD_POSITION = 0x68
+CMD_NORMAL_S8 = 0x6A
 CMD_NORMAL = 0x6D
+CMD_FLAG = 0x62
 CMD_COLOR = 0x6E
 CMD_BBOX = 0x6C
 CMD_END = 0x17
@@ -89,8 +95,21 @@ def _packet(stream, immediate, num, cmd, payload=b""):
     stream += payload
 
 
-def encode_chunk(corners, winding=1.0):
-    """corners: [(pos3, uv2|None, normal3|None, color4|None), ...]"""
+def _encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005),
+                  uv_mode="f32", normal_mode="s16", slot5="color",
+                  clear_y=False, terminator=True):
+    """Shared chunk writer for all layouts.
+    corners: [(pos3, uv2|None, normal3|None, color4|None), ...]
+    slots: packet immediates (position, UV, normal, color).
+    uv_mode: "f32" (0x64 floats, KB2/TXR3), "kb3" (0x6D s16 pairs x8 +
+      normalized, KB3), "s16" (0x65 s16/4096, RBC1).
+    normal_mode: "s16" (0x6D, KB2) or "s8" (0x6A, KB3/RBC1).
+    slot5: "color" (colour packet if present, END always; KB2/TXR3),
+      "kb3" (colour if present else 0x62 flags; END always),
+      "rbc1" (colour + END if present, else 0x62 all-FF flags, no END).
+    clear_y: clear the Y float LSB so no vertex reads as ADC (KB3/RBC1
+      separate strips need no joins). terminator: trailing 0x0404 CMD_1
+      packet (KB2/KB3 chunks carry it, RBC1 chunks do not)."""
     n = len(corners)
     positions = [c[0] for c in corners]
     mn = [min(p[k] for p in positions) for k in range(3)]
@@ -101,34 +120,84 @@ def encode_chunk(corners, winding=1.0):
             struct.pack("<4f3fI", mn[0], mn[1], mn[2], winding,
                         mx[0], mx[1], mx[2], 0x8000 | n))
     _packet(stream, 0x0104, 0, CMD_1)
-    _packet(stream, 0x8002, n, CMD_POSITION,
-            struct.pack("<%df" % (n * 3), *[v for p in positions for v in p]))
+    if clear_y:
+        pos_payload = bytearray()
+        for p in positions:
+            pos_payload += struct.pack("<3f", p[0], _clear_y_lsb(p[1]), p[2])
+        _packet(stream, slots[0], n, CMD_POSITION, bytes(pos_payload))
+    else:
+        _packet(stream, slots[0], n, CMD_POSITION,
+                struct.pack("<%df" % (n * 3), *[v for p in positions for v in p]))
     if any(c[1] is not None for c in corners):
-        _packet(stream, 0x8003, n, CMD_TEXCOORD_F,
-                struct.pack("<%df" % (n * 2),
-                            *[v for c in corners for v in (c[1] or (0.0, 0.0))]))
-    if any(c[2] is not None for c in corners):
-        payload = bytearray()
-        for c in corners:
-            nx, ny, nz = c[2] or (0.0, 0.0, 0.0)
-            payload += struct.pack("<4h",
-                                   round(max(-1.0, min(1.0, nx)) * 32767),
-                                   round(max(-1.0, min(1.0, ny)) * 32767),
-                                   round(max(-1.0, min(1.0, nz)) * 32767),
-                                   32767)
-        _packet(stream, 0x8004, n, CMD_NORMAL, bytes(payload))
-    if any(c[3] is not None for c in corners):
+        if uv_mode == "kb3":
+            def s16(v):
+                return max(-32767, min(32767, round(v)))
+            payload = bytearray()
+            for c in corners:
+                u, v = c[1] or (0.0, 0.0)
+                payload += struct.pack("<4h", s16(u / 8 * 32767), s16(v / 8 * 32767),
+                                       s16(u * 32767), s16(v * 32767))
+            _packet(stream, slots[1], n, CMD_TEXCOORD_S16X4, bytes(payload))
+        elif uv_mode == "s16":
+            def s16(v):
+                return max(-32767, min(32767, round(v * 4096)))
+            payload = bytearray()
+            for c in corners:
+                u, v = c[1] or (0.0, 0.0)
+                payload += struct.pack("<2h", s16(u), s16(v))
+            _packet(stream, slots[1], n, CMD_TEXCOORD_S16, bytes(payload))
+        else:
+            _packet(stream, slots[1], n, CMD_TEXCOORD_F,
+                    struct.pack("<%df" % (n * 2),
+                                *[v for c in corners for v in (c[1] or (0.0, 0.0))]))
+    has_normals = any(c[2] is not None for c in corners)
+    if has_normals:
+        if normal_mode == "s8":
+            payload = bytearray()
+            for c in corners:
+                for v in (c[2] or (0.0, 0.0, 0.0)):
+                    payload.append(max(-127, min(127, round(v * 127))) & 0xFF)
+            payload += b"\x00" * ((4 - len(payload) % 4) % 4)
+            _packet(stream, slots[2], n, CMD_NORMAL_S8, bytes(payload))
+        else:
+            payload = bytearray()
+            for c in corners:
+                nx, ny, nz = c[2] or (0.0, 0.0, 0.0)
+                payload += struct.pack("<4h",
+                                       round(max(-1.0, min(1.0, nx)) * 32767),
+                                       round(max(-1.0, min(1.0, ny)) * 32767),
+                                       round(max(-1.0, min(1.0, nz)) * 32767),
+                                       32767)
+            _packet(stream, slots[2], n, CMD_NORMAL, bytes(payload))
+    has_color = any(c[3] is not None for c in corners)
+    if has_color:
         payload = bytearray()
         for c in corners:
             for v in (c[3] or (1.0, 1.0, 1.0, 1.0)):
                 payload.append(max(0, min(255, round(v * 255))))
-        _packet(stream, 0xC005, n, CMD_COLOR, bytes(payload))
-    _packet(stream, 0x0000, 0, CMD_END)
-    _packet(stream, 0x0404, 0, CMD_1)
+        _packet(stream, slots[3], n, CMD_COLOR, bytes(payload))
+    if not has_color and slot5 in ("kb3", "rbc1"):
+        if slot5 == "kb3" and not has_normals:
+            flags = bytes([0xFF, 0xFF] + [0xFE] * max(0, n - 2)) if n >= 2 else bytes([0xFF] * n)
+        else:
+            flags = bytes([0xFF] * n)
+        total = ((n * 3 + 3) & ~3) - 2 * n
+        payload = flags + b"\x00" * max(0, total - len(flags))
+        _packet(stream, slots[3], n, CMD_FLAG, payload)
+    if slot5 != "rbc1" or has_color:
+        _packet(stream, 0x0000, 0, CMD_END)
+    if terminator:
+        _packet(stream, 0x0404, 0, CMD_1)
     while len(stream) % 16:
         stream.append(0)
     header = struct.pack("<IIII", (16 << 24) | (len(stream) // 16), 0, 0, n)
     return header + bytes(stream)
+
+
+def encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005)):
+    """KB2/TXR3 chunk (float UVs 0x64, s16 normals 0x6D). TXR3 uses slots
+    (0x8004, 0x8005, 0x8006, 0xC007) per its retail chunks."""
+    return _encode_chunk(corners, winding, slots=slots)
 
 
 def _bbox4(verts):
@@ -140,7 +209,7 @@ def _bbox4(verts):
 
 
 def _sfc_header(flags, tex_word, rgba, rgba2, vert_count, chunk_count,
-                strip_qwords, bbox_min, bbox_max, textured):
+                strip_qwords, bbox_min, bbox_max, textured, template=None):
     words = [flags, 0, 0, tex_word]
     words += list(rgba) + list(rgba2)
     words += [1.0, 1.0, 1.0, 50, 0x3C, 0, 0x0A, 0]
@@ -151,6 +220,15 @@ def _sfc_header(flags, tex_word, rgba, rgba2, vert_count, chunk_count,
     words += [0, 0, 0, 0, 0]
     words += [vert_count, chunk_count, strip_qwords - 1, 0]
     words += list(bbox_min) + list(bbox_max)
+    if template is not None:
+        # Source-file words 0,1,15,16,18,20,21,22,26 (flags, GS prim/clamp/
+        # alpha templates, ...). The game reads several of these directly
+        # (XVI_DrawModel::buildMatPacket in SLKA_251.46) and normalizes the
+        # rest in preConvertion, so verbatim reuse is the safe 1:1 path.
+        (words[0], words[1], words[15], words[16], words[18],
+         words[20], words[21], words[22], words[26]) = template
+    elif textured:
+        words[26] = 1.0
     return struct.pack("<40I", *[_float_bits(w) if isinstance(w, float)
                                   else w & 0xFFFFFFFF for w in words])
 
@@ -159,7 +237,75 @@ def _float_bits(v):
     return struct.unpack("<I", struct.pack("<f", v))[0]
 
 
-def encode_sfc(sfc):
+def _clear_y_lsb(y):
+    bits = struct.unpack("<I", struct.pack("<f", y))[0] & ~1
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def encode_chunk_kb3(corners, winding=1.0):
+    """KB3 chunk layout (all-00.1 files, verified on SLUS_213.94 car dats):
+    0x68 positions (Y LSB cleared so no vertex reads as ADC), 0x6D UVs as
+    s16 pairs (x8-scaled + normalized), 0x6A normals as s8, then slot 5:
+    0x6E colours if present, else 0x62 strip flags (all-0xFF with normals;
+    [0xFF, 0xFF, 0xFE...] piece pattern without). Strips are emitted as
+    separate chunks, so no ADC joins are needed."""
+    return _encode_chunk(corners, winding, uv_mode="kb3", normal_mode="s8",
+                         slot5="kb3", clear_y=True)
+
+
+def encode_chunk_rbc1(corners, winding=1.0):
+    """Racing Battle C1 GP chunk layout (SLPM_658.97 car dats): KB2-style
+    160-byte SFC headers and TIM2 container, but post-KB2 packets like
+    KB3 -- 0x68 positions (Y LSB cleared: the game skips ADC triangles by
+    Y LSB, and our strips are separate chunks with no joins), 0x65 UVs as
+    s16 (/4096), 0x6A normals as s8, slot 5: 0x6E colours if present else
+    0x62 strip flags (all-0xFF in retail files). Retail chunks carry the
+    0x17 end packet only in the colour variant, so we mirror that."""
+    return _encode_chunk(corners, winding, uv_mode="s16", normal_mode="s8",
+                         slot5="rbc1", clear_y=True, terminator=False)
+
+
+def _sfc_header_kb3(sfc, vert_count, chunk_count, strip_qwords, bbox_min, bbox_max):
+    """208-byte KB3 SFC header from the stashed source words (or a
+    fabrication based on the common SLUS_213.94 templates), with computed
+    fields patched at KB3 offsets (vert/chunk/strip at words 40-42)."""
+    template = sfc.get("template_full")
+    if template:
+        words = list(template) + [0] * 8
+    else:
+        words = [0] * 52
+        words[0] = 0x450 if sfc["textured"] else 0x11
+        words[16] = 0x800040 if sfc["textured"] else 0
+        words[17] = 0x100 if sfc["textured"] else 0
+        words[18] = 0x3C
+        words[20] = 0x0A
+        words[22] = 0x7FC00A if sfc["textured"] else 0
+        words[23] = 0x7FC if sfc["textured"] else 0
+        words[24] = 0x50000
+        words[30] = 0x3C
+        words[32] = 0x98
+        words[36] = 0x5040B
+    words[4:8] = list(sfc["material"])
+    if not template:
+        words[8:12] = [1.0, 1.0, 1.0, 1.0]
+    if template:
+        # Imported SFC: the material's tex group wins over the template's
+        # group byte, so reassigning a texture in Blender takes effect
+        # (the low byte of word 17 is template data and stays).
+        words[17] = ((sfc["texIndex"] & 0xFFFF) << 16) | ((sfc["texGroup"] & 0xFF) << 8) | (words[17] & 0xFF)
+    else:
+        words[17] = (sfc["texIndex"] << 16) | (words[17] & 0xFFFF)
+    words[40] = vert_count
+    words[41] = chunk_count
+    words[42] = strip_qwords - 1
+    words[43] = 0
+    words[44:48] = list(bbox_min)
+    words[48:52] = list(bbox_max)
+    return struct.pack("<52I", *[_float_bits(w) if isinstance(w, float)
+                                  else w & 0xFFFFFFFF for w in words])
+
+
+def encode_sfc(sfc, layout="kb2"):
     """sfc: {material, texGroup, texIndex, textured, strips}
     strips are lists of corners (see encode_chunk)."""
     chunks = []
@@ -168,26 +314,40 @@ def encode_sfc(sfc):
     for strip, flipped in sfc["strips"]:
         vert_count += len(strip)
         all_pos += [c[0] for c in strip]
-        chunks.append(encode_chunk(strip, -1.0 if flipped else 1.0))
+        if layout == "kb3":
+            chunks.append(encode_chunk_kb3(strip, -1.0 if flipped else 1.0))
+        elif layout == "rbc1":
+            chunks.append(encode_chunk_rbc1(strip, -1.0 if flipped else 1.0))
+        elif layout == "txr3":
+            chunks.append(encode_chunk(strip, -1.0 if flipped else 1.0,
+                                       slots=(0x8004, 0x8005, 0x8006, 0xC007)))
+        else:
+            chunks.append(encode_chunk(strip, -1.0 if flipped else 1.0))
     strip_data = b"".join(chunks) + b"\x00" * 16  # terminator qword
     bbox_min, bbox_max = _bbox4(all_pos)
-    flags = 0x404A3 if sfc["textured"] else 0x11
-    tex_word = ((sfc["texIndex"] & 0xFFFF) << 16) | ((sfc["texGroup"] & 0xFF) << 8)
-    header = _sfc_header(flags, tex_word, sfc["material"], (0.0, 0.0, 0.0, 1.0),
-                         vert_count, len(chunks), len(strip_data) // 16,
-                         bbox_min, bbox_max, sfc["textured"])
+    if layout == "kb3":
+        header = _sfc_header_kb3(sfc, vert_count, len(chunks), len(strip_data) // 16,
+                                 bbox_min, bbox_max)
+    else:
+        flags = 0x404A3 if sfc["textured"] else 0x11
+        tex_word = ((sfc["texIndex"] & 0xFFFF) << 16) | ((sfc["texGroup"] & 0xFF) << 8)
+        header = _sfc_header(flags, tex_word, sfc["material"], (0.0, 0.0, 0.0, 1.0),
+                             vert_count, len(chunks), len(strip_data) // 16,
+                             bbox_min, bbox_max, sfc["textured"], sfc.get("template"))
     return header + strip_data
 
 
-def encode_obj(obj):
+def encode_obj(obj, layout="kb2"):
     """obj: {parent (index or -1), translation, rotation, scale, sfcs}"""
     has_parent = obj["parent"] >= 0
     geo = len(obj["sfcs"]) > 0
-    flags = (0x30 if geo else 0) | (1 if has_parent else 0)
+    # Bit 0x10 = has geometry (the test preConvertion uses); bits 0x20/0x40
+    # are derived from the SFC flags by the game at load, so don't set them.
+    flags = (0x10 if geo else 0) | (1 if has_parent else 0)
     word3 = (3 if geo else 0) | (0x10000 if has_parent else 0)
     words = [flags, 0, 0, word3, obj["parent"] if has_parent else 0, 0, 0, 0]
     words += list(obj["translation"]) + [1.0]
-    words += list(obj["rotation"]) + [0]
+    words += list(obj["rotation"]) + [1.0]
     words += list(obj["scale"]) + [_float_bits(1.0)]
     out = bytearray(struct.pack("<20I", *[w if isinstance(w, int) else _float_bits(w)
                                           for w in words]))
@@ -197,21 +357,34 @@ def encode_obj(obj):
         out += struct.pack("<4I", 0, 0, 0, len(obj["sfcs"]))
         out += struct.pack("<4f", *mn) + struct.pack("<4f", *mx)
         for sfc in obj["sfcs"]:
-            out += encode_sfc(sfc)
+            out += encode_sfc(sfc, layout)
     return bytes(out)
 
 
-def build_xvi(objs):
-    """objs: list of dicts for encode_obj. Returns complete .xvi bytes."""
+def build_xvi(objs, layout="kb2"):
+    """objs: list of dicts for encode_obj. Returns complete .xvi bytes.
+    layout: "kb2" (0IVX00.1/LDMX00.2/MRON00.2, 160B SFC headers),
+    "rbc1" (same versions/headers as KB2, post-KB2 packets; Racing Battle
+    C1 GP), or "kb3" (all-00.1, 208B SFC headers, SLUS_213.94 cars)."""
     count = len(objs)
-    unk_words = list(range(count + 1))
-    while len(unk_words) % 4:
-        unk_words.append(count)
+    # Identity index table, 16-byte aligned (retail files pad with the
+    # count value itself, e.g. 23 OBJs -> 24 words ending in 23).
+    n_unk_words = ((count + 3) // 4) * 4 or 4
+    unk_words = (list(range(count + 1)) + [count] * n_unk_words)[:n_unk_words]
     unk = b"".join(struct.pack("<I", w) for w in unk_words)
-    header = b"0IVX00.1" + b"\x00" * 8 + b"LDMX00.2MRON00.2"
-    header += struct.pack("<IIII", 1, count, 0, len(unk))
-    act = struct.pack("<12I", 1, 0, 0, 0, count, 0, 1, 0, 0, 0, 0, len(unk))
-    body = b"".join(encode_obj(o) for o in objs)
+    if layout == "kb3":
+        header = b"0IVX00.1" + b"\x00" * 8 + b"LDMX00.1MRON00.1"
+        header += struct.pack("<IIII", 1, count, 0, len(unk))
+        # KB3 ACT (SLUS_213.94 car dats): word6=1, word11=0 unlike KB2 cars.
+        act = struct.pack("<12I", 3, 0, 0, 0, count, 0, 1, 0, 0, 0, 0, 0)
+    else:
+        header = b"0IVX00.1" + b"\x00" * 8 + b"LDMX00.2MRON00.2"
+        header += struct.pack("<IIII", 1, count, 0, len(unk))
+        # ACT flags/word6 = 3/2 as observed in 00001000/1/2.dat (other files
+        # differ: 00000999.dat has 1/2, 00000254.dat 2/1; semantics unknown,
+        # and the game overwrites words 5 and 9 with runtime pointers anyway).
+        act = struct.pack("<12I", 3, 0, 0, 0, count, 0, 2, 0, 0, 0, 0, len(unk))
+    body = b"".join(encode_obj(o, layout) for o in objs)
     return header + unk + act + body + b"\x00" * 16
 
 
@@ -226,24 +399,40 @@ def _game_local_matrix(obj, conv):
 
 
 def _corner_normals(mesh):
-    """Per-loop normals. `loop_normals` was renamed `corner_normals` in 4.1+,
-    so read whichever this Blender exposes."""
-    for name in ("corner_normals", "loop_normals"):
-        coll = getattr(mesh, name, None)
-        if coll is not None:
-            try:
-                return [tuple(n.vector) if hasattr(n, "vector") else tuple(n) for n in coll]
-            except Exception:
-                pass
-    return None
+    """Per-loop normals. `loop_normals` was replaced by the `corner_normals`
+    collection in Blender 4.1 and removed afterwards."""
+    return [tuple(n.vector) if hasattr(n, "vector") else tuple(n)
+            for n in mesh.corner_normals]
 
 
-def _mesh_sfcs(obj, game_matrix):
+def _material_tex_prop(material, name, default=0):
+    """Registered RNA property when the addon is enabled, else the legacy
+    custom property written by older versions."""
+    value = getattr(material, name, None)
+    return int(value) if value is not None else int(material.get(name, default))
+
+
+def _sanitize_tex_slot(group, index):
+    """Clamp a texture group/index to the file-format ranges (group is a
+    u8, index a u16), matching the masking encode_sfc applies to the SFC
+    texture word. Without this, a fat-fingered property value would make
+    build_tim2_subfiles loop over millions of dummy pictures."""
+    return group & 0xFF, index & 0xFFFF
+
+
+def _mesh_sfcs(obj, game_matrix, pos_matrix=None):
+    """SFC dicts for one mesh object.
+
+    pos_matrix: when merging this mesh into a parent EMPTY's OBJ, the
+    child's game-local matrix; vertex positions are baked by it (the OBJ
+    matrix then comes from the empty). Without it, positions stay in mesh
+    local space and the OBJ matrix carries the transform, as before.
+    """
     import bpy
     mesh = obj.data
     mesh.calc_loop_triangles()
     uv_data = mesh.uv_layers.active.data if mesh.uv_layers.active else None
-    loop_normals = _corner_normals(mesh)
+    corner_normals = _corner_normals(mesh)
     rot = game_matrix.to_3x3()
 
     def xform_normal(n):
@@ -256,33 +445,92 @@ def _mesh_sfcs(obj, game_matrix):
     if hasattr(mesh, "color_attributes") and mesh.color_attributes.active_color:
         color_attr = mesh.color_attributes.active_color
 
+    # Per-material import metadata: which attribute packets to write
+    # (xmdl_packet_mask; -1 = derive from the mesh as-is) and the source
+    # SFC header template words.
+    mat_mask = {}
+    mat_template = {}
+    mat_template_full = {}
+    mat_uv_scale = {}
+    for mi, material in enumerate(mesh.materials):
+        if material:
+            mat_mask[mi] = _material_tex_prop(material, "xmdl_packet_mask", -1)
+            # File UVs are GS-buffer normalized (tim2.gs_uv_transform);
+            # invert per material when its image came from a Genki import
+            # (the stashed xmdl_tex0 marks it, so hand-made scenes keep
+            # raw UVs).
+            if material.node_tree:
+                for node in material.node_tree.nodes:
+                    if node.type == 'TEX_IMAGE' and node.image is not None \
+                            and node.image.get("xmdl_tex0") is not None \
+                            and node.image.size[0] and node.image.size[1]:
+                        from .tim2 import gs_uv_transform
+                        _raw = node.image.get("xmdl_tex0")
+                        try:
+                            _tex0 = int(_raw, 16) if isinstance(_raw, str) else int(_raw or 0)
+                        except (TypeError, ValueError):
+                            _tex0 = 0
+                        _tf = list(gs_uv_transform(
+                            _tex0, node.image.size[0], node.image.size[1]))
+                        # Per-SFC CLAMP transforms stamped at import
+                        # (TXR3 light parts) override the axes they cover.
+                        _sy = material.get("xmdl_uv_sy")
+                        _oy = material.get("xmdl_uv_oy")
+                        if _sy is not None and _oy is not None:
+                            _tf[1] = float(_sy)
+                            _tf[3] = float(_oy)
+                        _sx = material.get("xmdl_uv_sx")
+                        _ox = material.get("xmdl_uv_ox")
+                        if _sx is not None and _ox is not None:
+                            _tf[0] = float(_sx)
+                            _tf[2] = float(_ox)
+                        mat_uv_scale[mi] = tuple(_tf)
+                        break
+            tmpl = getattr(material, "xmdl_sfc_template", None)
+            if tmpl is not None and len(tmpl) == 9 and tmpl[0] >= 0:
+                mat_template[mi] = tuple(int(v) for v in tmpl)
+            tmpl_a = getattr(material, "xmdl_sfc_words", None)
+            tmpl_b = getattr(material, "xmdl_sfc_words_b", None)
+            if tmpl_a is not None and tmpl_b is not None \
+                    and len(tmpl_a) == 32 and len(tmpl_b) == 12 \
+                    and tmpl_a[0] >= 0 and tmpl_b[0] >= 0:
+                mat_template_full[mi] = tuple(int(v) for v in tmpl_a) + \
+                    tuple(int(v) for v in tmpl_b)
+
     corner_index = {}
     corners = []
 
-    def corner(loop_i):
+    def corner(loop_i, mask, uv_tf=(1.0, 1.0, 0.0, 0.0)):
         loop = mesh.loops[loop_i]
         vi = loop.vertex_index
-        n = loop_normals[loop_i] if loop_normals else tuple(mesh.vertices[vi].normal)
+        n = corner_normals[loop_i] if corner_normals else tuple(mesh.vertices[vi].normal)
         uv = None
-        if uv_data:
+        if uv_data and (mask < 0 or mask & 1):
             u, v = uv_data[loop_i].uv
-            uv = (u, 1.0 - v)
+            uv = (u / uv_tf[0] + uv_tf[2], (1.0 - v) / uv_tf[1] + uv_tf[3])
         color = None
-        if color_attr:
+        if color_attr and (mask < 0 or mask & 4):
             entry = color_attr.data[loop_i if color_attr.domain == 'CORNER' else vi]
             color = tuple(entry.color)
-        key = (vi, uv, tuple(round(x, 5) for x in n), color)
+        n_out = xform_normal(n) if (mask < 0 or mask & 2) else None
+        n_key = tuple(round(x, 5) for x in n) if n_out is not None else None
+        key = (vi, uv, n_key, color)
         idx = corner_index.get(key)
         if idx is None:
             idx = len(corners)
             corner_index[key] = idx
-            corners.append((tuple(mesh.vertices[vi].co), uv, xform_normal(n), color))
+            co = mesh.vertices[vi].co
+            pos = tuple(pos_matrix @ co) if pos_matrix is not None else tuple(co)
+            corners.append((pos, uv, n_out, color))
         return idx
 
     by_material = {}
     for tri in mesh.loop_triangles:
+        mask = mat_mask.get(tri.material_index, -1)
         tris = by_material.setdefault(tri.material_index, [])
-        tris.append((corner(tri.loops[0]), corner(tri.loops[1]), corner(tri.loops[2])))
+        scale = mat_uv_scale.get(tri.material_index, (1.0, 1.0, 0.0, 0.0))
+        tris.append((corner(tri.loops[0], mask, scale), corner(tri.loops[1], mask, scale),
+                     corner(tri.loops[2], mask, scale)))
 
     sfcs = []
     for mat_idx, tris in by_material.items():
@@ -290,40 +538,59 @@ def _mesh_sfcs(obj, game_matrix):
         rgba = (0.8, 0.8, 0.8, 1.0)
         tex_group = tex_index = 0
         if material:
-            tex_group = int(material.get("xmdl_tex_group", 0))
-            tex_index = int(material.get("xmdl_tex_index", 0))
-            if material.use_nodes and "Principled BSDF" in material.node_tree.nodes:
-                rgba = tuple(material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value)
+            tex_group = _material_tex_prop(material, "xmdl_tex_group")
+            tex_index = _material_tex_prop(material, "xmdl_tex_index")
+            if material.node_tree:
+                bsdf = next((n for n in material.node_tree.nodes
+                             if n.type == 'BSDF_PRINCIPLED'), None)
+                if bsdf:
+                    rgba = tuple(bsdf.inputs["Base Color"].default_value)
+        mask = mat_mask.get(mat_idx, -1)
         strips = [([corners[i] for i in strip], flipped)
                   for strip, flipped in stripify(tris)]
         sfcs.append({
             "material": rgba,
             "texGroup": tex_group,
             "texIndex": tex_index,
-            "textured": uv_data is not None,
+            "textured": uv_data is not None and (mask < 0 or bool(mask & 1)),
+            "template": mat_template.get(mat_idx),
+            "template_full": mat_template_full.get(mat_idx),
             "strips": strips,
         })
     return sfcs
 
 
-def collect_export_objs(use_selection):
+def collect_export_objs(use_selection, layout="kb2"):
+    """(objs, materials, subfile_template) for build_xvi / build_tim2_subfiles.
+    The template comes from the exported nodes only (never from unrelated
+    objects elsewhere in the scene). With layout "kb3", an OBJ whose raw
+    rotation was stashed at import (popup-headlight degree angles the
+    parser drops, see xvi.py) gets that rotation back verbatim.
+
+    OBJ structure mirrors the source file layout: one OBJ per EMPTY (plus
+    meshes with no EMPTY parent), with mesh children of an EMPTY merged
+    into that EMPTY's OBJ as SFCs (their local transforms baked in), and
+    geometry-less leaf empties preserved. Identity empties with a single
+    child at the front (the filename root created on import) are dropped.
+    """
     import bpy
     from mathutils import Matrix
     from math import radians
 
     if use_selection:
-        meshes = []
-
-        def collect(obj):
-            if obj.type == 'MESH':
-                meshes.append(obj)
-            for child in obj.children:
-                collect(child)
-
-        for obj in bpy.context.selected_objects:
-            collect(obj)
+        roots = []
+        seen_roots = set()
+        stack = list(bpy.context.selected_objects)
+        while stack:
+            o = stack.pop()
+            if id(o) in seen_roots:
+                continue
+            seen_roots.add(id(o))
+            roots.append(o)
+            stack.extend(o.children)
     else:
-        meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+        roots = list(bpy.context.scene.objects)
+
     nodes = []
     seen = set()
 
@@ -335,36 +602,250 @@ def collect_export_objs(use_selection):
             visit(obj.parent)
         nodes.append(obj)
 
-    for mesh_obj in meshes:
-        visit(mesh_obj)
+    for root in roots:
+        visit(root)
+
+    # Before the identity-root drop below can remove the import root.
+    template = None
+    for node in nodes:
+        value = node.get("xvi_sub_template")
+        if value:
+            template = str(value)
+            break
+
+    identity = Matrix.Identity(4)
+    while len(nodes) > 1 and nodes[0].type == 'EMPTY' \
+            and nodes[0].matrix_local == identity:
+        if sum(1 for o in nodes if o.parent is nodes[0]) != 1:
+            break
+        nodes.pop(0)
 
     conv = Matrix.Rotation(radians(90), 4, 'X')
-    index_of = {id(o): i for i, o in enumerate(nodes)}
+    index_of = {}
+    by_node = {}
     objs = []
-    for obj in nodes:
-        game = _game_local_matrix(obj, conv)
+    materials = []
+    for node in nodes:
+        if node.type == 'MESH':
+            materials.extend(node.data.materials)
+        parent = node.parent
+        if node.type == 'MESH' and parent is not None \
+                and parent.type == 'EMPTY' and id(parent) in by_node:
+            game = _game_local_matrix(node, conv)
+            by_node[id(parent)]["sfcs"].extend(_mesh_sfcs(node, game, game))
+            index_of[id(node)] = index_of[id(parent)]
+            continue
+        game = _game_local_matrix(node, conv)
         trans, quat, scale = game.decompose()
-        parent = index_of.get(id(obj.parent), -1) if obj.parent else -1
-        if parent == index_of[id(obj)]:
-            parent = -1
-        objs.append({
-            "parent": parent,
+        rotation = tuple(quat.to_euler('XYZ'))
+        if layout == "kb3":
+            raw = node.get("xmdl_raw_rotation")
+            if raw:
+                rotation = tuple(
+                    struct.unpack("<f", struct.pack("<I", int(h, 16)))[0]
+                    for h in str(raw).split(","))
+        entry = {
+            "parent": index_of.get(id(parent), -1) if parent else -1,
             "translation": tuple(trans),
-            "rotation": tuple(quat.to_euler('XYZ')),
+            "rotation": rotation,
             "scale": tuple(scale),
-            "sfcs": _mesh_sfcs(obj, game) if obj.type == 'MESH' else [],
-        })
-    return objs
+            "sfcs": _mesh_sfcs(node, game) if node.type == 'MESH' else [],
+        }
+        by_node[id(node)] = entry
+        index_of[id(node)] = len(objs)
+        objs.append(entry)
+    return objs, materials, template
 
 
-def export_xvi_data(filepath, use_selection, wrap_dat):
+def _encode_image_picture(img):
+    """Encode one Blender image as a TIM2 picture segment, reusing its
+    source format/header words when the size still matches."""
+    from array import array
+    from .tim2 import PSM_T8, encode_picture
+
+    w, h = img.size
+    if not w or not h:
+        return encode_picture(1, 1, b"\x00\x00\x00\xff", PSM_T8)
+    buf = array('f', bytes(4 * w * h * 4))
+    img.pixels.foreach_get(buf)
+    flat = bytes(round(min(1.0, max(0.0, v)) * 255) for v in buf)
+    # Blender image row 0 is the bottom row; TIM2 row 0 is the top row.
+    row = w * 4
+    rgba = b"".join(flat[y * row:(y + 1) * row] for y in range(h - 1, -1, -1))
+    psm = getattr(img, "xmdl_psm", -1)
+    if psm is None or psm < 0:
+        psm = PSM_T8
+    tex0 = None
+    if img.get("xmdl_pic_w") == w and img.get("xmdl_pic_h") == h:
+        raw_tex0 = img.get("xmdl_tex0")
+        try:
+            tex0 = int(raw_tex0, 16) if isinstance(raw_tex0, str) else int(raw_tex0)
+        except (TypeError, ValueError):
+            tex0 = None
+    if not isinstance(tex0, int) or not 0 <= tex0 < 1 << 64:
+        tex0 = None
+    try:
+        return encode_picture(w, h, rgba, psm, tex0=tex0)
+    except ValueError:
+        return encode_picture(w, h, rgba, PSM_T8)
+
+
+def build_tim2_subfiles(materials, objs, layout="kb2"):
+    """Texture subfiles for a .dat container, pictures ordered by texture
+    index with dummy fills so indices stay aligned.
+
+    KB2/RBC1: one TIM2 file per texture group (ordinal), plus a trailing
+    16-byte empty subfile as in retail car containers.
+    KB1: one TIM2 file per group 1..max (group = ordinal+1), no trailing
+    empty subfile.
+    KB3: a single bare picture-stream subfile (no TIM2 global header,
+    group is always 0), pictures chained by total size.
+    """
+    from .tim2 import PSM_T8, encode_picture, encode_tim2
+
+    wanted = {}
+    for mat in materials:
+        if not mat or not getattr(mat, "node_tree", None):
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type == 'TEX_IMAGE' and node.image is not None:
+                g = _material_tex_prop(mat, "xmdl_tex_group")
+                i = _material_tex_prop(mat, "xmdl_tex_index")
+                sg, si = _sanitize_tex_slot(g, i)
+                if (sg, si) != (g, i):
+                    print("xvi export: texture slot (%d, %d) on material %r "
+                          "out of range, clamped to (%d, %d)" % (g, i, mat.name, sg, si))
+                wanted.setdefault((sg, si), node.image)
+                break
+    dummy = encode_picture(1, 1, b"\x00\x00\x00\xff", PSM_T8)
+    if layout == "kb3":
+        idxs = set()
+        for o in objs:
+            for s in o["sfcs"]:
+                idxs.add(_sanitize_tex_slot(s["texGroup"], s["texIndex"])[1])
+        wanted_idx = {}
+        for (g, i), img in wanted.items():
+            if g == 1:
+                wanted_idx.setdefault(i, img)
+            elif g != 0:
+                print("xvi export: KB3 target ignores texture group %d "
+                      "(bare picture stream is group 1)" % g)
+            idxs.add(i)
+        if not idxs:
+            return []
+        pics = []
+        for i in range(max(idxs) + 1):
+            img = wanted_idx.get(i)
+            pics.append(_encode_image_picture(img) if img is not None else dummy)
+        return [b"".join(pics)]
+    if layout == "txr3":
+        # TXR3 car dats carry one TIM2 subfile; SFC texture group is
+        # always 0 and the index is the global picture index.
+        idxs = set()
+        for o in objs:
+            for s in o["sfcs"]:
+                sg, si = _sanitize_tex_slot(s["texGroup"], s["texIndex"])
+                if sg != 0:
+                    print("xvi export: TXR3 target ignores texture group %d "
+                          "(single TIM2, group always 0)" % sg)
+                idxs.add(si)
+        wanted_idx = {}
+        for (g, i), img in wanted.items():
+            if g == 0:
+                wanted_idx.setdefault(i, img)
+            idxs.add(i)
+        if not idxs:
+            return []
+        pics = []
+        for i in range(max(idxs) + 1):
+            img = wanted_idx.get(i)
+            pics.append(_encode_image_picture(img) if img is not None else dummy)
+        return [encode_tim2(pics)]
+    groups = {}
+    for o in objs:
+        for s in o["sfcs"]:
+            sg, si = _sanitize_tex_slot(s["texGroup"], s["texIndex"])
+            groups.setdefault(sg, set()).add(si)
+    for g, i in wanted:
+        groups.setdefault(g, set()).add(i)
+    if not groups:
+        return []
+    if layout == "kb1":
+        # KB1 registers TIM2 subfiles at group = ordinal+1 (group 0 is
+        # never assigned from the car dat), and retail containers have
+        # no trailing zero subfile. One TIM2 per group 1..max, in order.
+        subs = []
+        for g in range(1, max(groups) + 1):
+            idxs = groups.get(g, set())
+            pics = []
+            for i in range(max(idxs) + 1 if idxs else 1):
+                img = wanted.get((g, i))
+                pics.append(_encode_image_picture(img) if img is not None else dummy)
+            subs.append(encode_tim2(pics))
+        return subs
+    subs = []
+    for g in range(max(groups) + 1):
+        idxs = groups.get(g, set())
+        pics = []
+        for i in range(max(idxs) + 1 if idxs else 1):
+            img = wanted.get((g, i))
+            pics.append(_encode_image_picture(img) if img is not None else dummy)
+        subs.append(encode_tim2(pics))
+    subs.append(b"\x00" * 16)
+    return subs
+
+
+def _wrap_with_template(model_data, tex_subs, template):
+    """Rebuild a .dat container following the source subfile template
+    stashed at import ("xvi_sub_template" custom property): "M" = model,
+    "T" = next texture subfile, "X<hex>" = exotic subfile verbatim
+    (Racing Battle car dats carry 112-byte tables between the model and
+    its TIM2s; their semantics are unknown, so they round-trip as-is).
+    Leftover texture subfiles go before a trailing all-zero exotic slot,
+    matching the retail trailing empty subfile."""
     from .container import build_container
-    objs = collect_export_objs(use_selection)
+    if not template:
+        return build_container([model_data] + tex_subs)
+    slots = []
+    ti = 0
+    used_model = False
+    for tok in template.split(","):
+        if tok == "M":
+            if not used_model:
+                slots.append(model_data)
+                used_model = True
+        elif tok == "T":
+            if ti < len(tex_subs):
+                slots.append(tex_subs[ti])
+                ti += 1
+        elif tok.startswith("X"):
+            slots.append(bytes.fromhex(tok[1:]))
+    if not used_model:
+        slots.insert(0, model_data)
+    if ti < len(tex_subs):
+        rest = tex_subs[ti:]
+        # build_tim2_subfiles appends a trailing empty subfile (KB2 style);
+        # if the template already ends with an all-zero exotic slot, don't
+        # duplicate it.
+        if rest and not any(rest[-1]) and slots and not any(slots[-1]):
+            rest = rest[:-1]
+        if slots and not any(slots[-1]):
+            slots[-1:-1] = rest
+        else:
+            slots.extend(rest)
+    return build_container(slots)
+
+
+def export_xvi_data(filepath, use_selection, wrap_dat, target="KB2"):
+    import bpy
+    layout = target.lower()
+    objs, materials, template = collect_export_objs(use_selection, layout)
     if not objs:
         raise RuntimeError("Nothing to export: no mesh objects found")
-    data = build_xvi(objs)
+    data = build_xvi(objs, layout)
     if wrap_dat:
-        data = build_container([data])
+        data = _wrap_with_template(
+            data, build_tim2_subfiles(materials, objs, layout), template)
     with open(filepath, 'wb') as f:
         f.write(data)
     return len(objs)

@@ -1,4 +1,4 @@
-def StripToTriangle(triangleStripList, faceDir=[]):
+def strip_to_triangle(triangleStripList, faceDir=[]):
     faces = []
     cte = 0
     if 0 in faceDir:

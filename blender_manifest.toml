@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "xvi_xmdl"
+version = "1.6.4"
+name = "Import/Export XVI XMDL"
+tagline = "Import and export models from Genki PS2 games"
+maintainer = "GreenTrafficLight (original), igorciz777 (fork)"
+type = "add-on"
+
+website = "https://github.com/igorciz777/XVI-XMDL-Blender-Addon"
+
+blender_version_min = "5.0.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Import XVI XMDL models and export .xvi/.dat files"

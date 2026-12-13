@@ -1,8 +1,8 @@
-from .Utilities import *
-from mathutils import *
-
 import struct
-import numpy as np
+
+from mathutils import Vector
+
+from .utilities.functions import strip_to_triangle
 
 
 class XVI_Header(object):
@@ -58,6 +58,18 @@ class XVI_meshHeader(object):
 
         self.translation = (br.readFloat(), br.readFloat(), br.readFloat(), br.readFloat())  # +0x20
         self.rotation = (br.readFloat(), br.readFloat(), br.readFloat())  # +0x30 (radians)
+        # Pop-up headlight OBJs in KB3 store their animation angle here
+        # in degrees (e.g. -40.0 on car-space lamp geometry, +40.0 on the
+        # pivot anchors; SLUS_213.94 entries 427/1824) instead of a static
+        # Euler rotation — the game overrides it at runtime and the
+        # geometry is authored in the closed position. No legitimate
+        # matrix-decomposed Euler exceeds +-pi per component (KB2 popups
+        # store 1.222 rad), so implausible components are dropped. The raw
+        # triple is kept on rotationRaw so a KB3 export can restore it
+        # verbatim (the importer stashes it on the empty).
+        self.rotationRaw = self.rotation
+        self.rotation = tuple(
+            0.0 if abs(r) > 3.14159265 else r for r in self.rotation)
         br.seek(4, 1)  # +0x3c
         self.scale = (br.readFloat(), br.readFloat(), br.readFloat())  # +0x40
         br.seek(4, 1)  # +0x4c
@@ -73,6 +85,7 @@ class XVI_meshHeader(object):
 class XVI_subMeshHeader(object):
     def __init__(self, br, xmdl_version, norm_version):
         super().__init__()
+        header_start = br.tell()
 
         # SFC header (0xa0 bytes). Field offsets verified against
         # XVI_XMDL_F2::SFC in the KB2 ELF (buildSfcPacket/buildMatPacket).
@@ -99,6 +112,34 @@ class XVI_subMeshHeader(object):
 
         self.bboxMin = tuple(br.readFloat() for _ in range(4))  # +0x80
         self.bboxMax = tuple(br.readFloat() for _ in range(4))  # +0x90
+
+        # Raw header words, so the exporter can reproduce the SFC template
+        # words it cannot derive (the game reads gsPrim/gsClamp/gsAlpha and
+        # friends straight from the file; see XVI_DrawModel::buildMatPacket
+        # in SLKA_251.46).
+        header_end = br.tell()
+        br.seek(header_start, 0)
+        self.words = [br.readUInt() for _ in range((header_end - header_start) // 4)]
+        br.seek(header_end, 0)
+
+        # KB3 layout (all-00.1 versions): an extra 48-byte template block
+        # at +0x40 (208-byte header), textured bit moves to 0x40, and the
+        # texture group/index move to word 17 (group = byte1, index =
+        # >>16; verified against XVI_DrawModel::buildSfcPacket's texture
+        # lookup getTextureEnv(u8 @SFC+0x45, u16 @SFC+0x46) in
+        # SLPM_660.22). Group 1 = the car dat's own bare picture stream;
+        # group 0 = shared/boot textures outside the car dat (no image in
+        # the container; material colour only). Word29>>16 is the
+        # reflection-layer index (its group byte is word29 byte1).
+        self.is_kb3 = xmdl_version == "00.1" and norm_version == "00.1"
+        if self.is_kb3:
+            self.texGroup = (self.words[17] >> 8) & 0xFF
+            self.texIndex = (self.words[17] >> 16) & 0xFFFF
+            self.texIndex2 = (self.words[29] >> 16) & 0xFFFF
+            self.textured = bool(self.flags & 0x40)
+        else:
+            self.texIndex2 = 0
+            self.textured = bool(self.flags & 0x20)
 
 
 class XVI_chunk(object):
@@ -346,6 +387,7 @@ class XVI(object):
                 "hasParent": bool(self.xvi_meshHeader.flags & 1),
                 "translation": self.xvi_meshHeader.translation,
                 "rotation": self.xvi_meshHeader.rotation,
+                "rotationRaw": self.xvi_meshHeader.rotationRaw,
                 "scale": self.xvi_meshHeader.scale,
             })
 
@@ -371,8 +413,12 @@ class XVI(object):
                     "flags": self.xvi_submeshHeader.flags,
                     "texGroup": self.xvi_submeshHeader.texGroup,
                     "texIndex": self.xvi_submeshHeader.texIndex,
+                    "texIndex2": self.xvi_submeshHeader.texIndex2,
+                    "textured": self.xvi_submeshHeader.textured,
+                    "isKb3": self.xvi_submeshHeader.is_kb3,
                     "bboxMin": self.xvi_submeshHeader.bboxMin,
                     "bboxMax": self.xvi_submeshHeader.bboxMax,
+                    "headerWords": self.xvi_submeshHeader.words,
                 })
 
                 subMeshPositions = []
@@ -434,7 +480,7 @@ class XVI(object):
                 meshTexCoords2.append(subMeshTexCoords2)
                 meshNormals.append(subMeshNormals)
                 meshColors.append(subMeshColors)
-                meshFaces.append(StripToTriangle(subMeshFaces, subMeshFacesDirection))
+                meshFaces.append(strip_to_triangle(subMeshFaces, subMeshFacesDirection))
                 meshMaterials.append([self.xvi_submeshHeader.r, self.xvi_submeshHeader.g, self.xvi_submeshHeader.b,
                                       self.xvi_submeshHeader.a])
 
