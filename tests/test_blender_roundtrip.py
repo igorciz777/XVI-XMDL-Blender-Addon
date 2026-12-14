@@ -389,6 +389,95 @@ def main():
     else:
         print("KB3 popup sample not found, skipping KB3 popup check")
 
+    # KB2 track (Haruna entries 5359..5593; tested on 5359..5360):
+    # sections carry no textures — banks live in separate dats (group 0
+    # = entry 5357 sub0's 100 pics). Import via the track mode and check
+    # the assembled hierarchy, bank images, material links and that
+    # tiling UVs (well outside [0,1]) survive with images attached.
+    kb2_track_first = os.path.join(
+        WORKSPACE, "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT", "00005359.dat")
+    if os.path.exists(kb2_track_first):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.import_scene.xvi_data(
+            filepath=kb2_track_first, import_mode="KB2_TRACK",
+            track_first=5359, track_last=5360)
+        st = mesh_stats()
+        print("KB2TRACK meshes=%d verts=%d polys=%d images=%d" % st[:4])
+        assert bpy.data.objects.get("track_5359_5360") is not None
+        assert st[0] == 48, st[:4]  # SFCs: 5359 (15+10) + 5360 (14+9)
+        assert st[3] >= 100, st[:4]  # group-0 bank pictures decoded once
+        linked = [m for m in bpy.data.materials
+                  if getattr(m, "xmdl_tex_group", None) == 0 and m.node_tree
+                  and any(n.type == 'TEX_IMAGE' and n.image
+                          and n.image.name.startswith("trackbank_g0")
+                          for n in m.node_tree.nodes)]
+        assert linked, "no group-0 material linked to a bank image"
+        # Pictures with transparency get texture-alpha wired into the
+        # Principled Alpha input; render method stays DITHERED (cutout).
+        alpha_linked = []
+        for m in linked:
+            bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+            if bsdf.inputs['Alpha'].links:
+                alpha_linked.append(m)
+        assert alpha_linked, "no material has texture alpha linked"
+        assert all(m.surface_render_method == 'DITHERED' for m in alpha_linked), \
+            [m.surface_render_method for m in alpha_linked]
+        # Alpha linking is gated on the SFC gsTest ATE bit: road pic98
+        # (ATE off, graded palette alphas) must NOT link, foliage pic0
+        # (ATE on) must.
+        def _mat_for_image(img_name):
+            for m in bpy.data.materials:
+                if not m.node_tree:
+                    continue
+                for n in m.node_tree.nodes:
+                    if n.type == 'TEX_IMAGE' and n.image and n.image.name == img_name:
+                        return m
+            return None
+
+        def _alpha_linked(mat):
+            bsdf = next(n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+            return bool(bsdf.inputs['Alpha'].links)
+
+        m98 = _mat_for_image("trackbank_g0_e5357_p98")
+        assert m98 is not None and not _alpha_linked(m98), m98
+        m0 = _mat_for_image("trackbank_g0_e5357_p0")
+        assert m0 is not None and _alpha_linked(m0), m0
+        umax = max(d.uv.x for o in bpy.context.scene.objects
+                   if o.type == 'MESH' and o.data.uv_layers.active
+                   for d in o.data.uv_layers.active.data)
+        print("KB2TRACK max U %.3f" % umax)
+        assert umax > 2.0, umax  # tiling UVs preserved, not clamped
+        # Bank pictures are GS-swizzled in the file (PictFormat != 0);
+        # pic 23 is a checkerboard: de-swizzled pixels must alternate
+        # pure white/black 16px apart (Blender rows are bottom-up).
+        bank23 = bpy.data.images.get("trackbank_g0_e5357_p23")
+        assert bank23 is not None and bank23.size[0] == 256 and bank23.size[1] == 128
+        px = bank23.pixels[:]
+        bw = bank23.size[0]
+
+        def _gray(x, y_top):
+            o = ((127 - y_top) * bw + x) * 4
+            return px[o]
+        assert _gray(8, 100) > 0.99 and _gray(24, 100) < 0.01, \
+            (_gray(8, 100), _gray(24, 100))
+        # LOD choice: first 0IVX per section is HIGH (15+14 SFCs here),
+        # second is LOW (10+9); BOTH (above) sums to 48.
+        for lod, expect_meshes, expect_root in (
+                ("HIGH", 29, "track_5359_5360_high"),
+                ("LOW", 19, "track_5359_5360_low")):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.ops.import_scene.xvi_data(
+                filepath=kb2_track_first, import_mode="KB2_TRACK",
+                track_first=5359, track_last=5360, lod=lod)
+            st = mesh_stats()
+            print("KB2TRACK %s meshes=%d verts=%d polys=%d images=%d" % ((lod,) + st[:4]))
+            assert bpy.data.objects.get(expect_root) is not None
+            assert st[0] == expect_meshes, (lod, st[:4])
+    else:
+        print("KB2 track sample not found, skipping KB2 track check")
+
     print("BLENDER ROUNDTRIP PASS")
 
 

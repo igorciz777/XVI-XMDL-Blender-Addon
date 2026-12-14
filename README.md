@@ -30,6 +30,39 @@ now opens those containers directly:
   the parent-OBJ chain (flag bit 0, parent index at +0x10) are applied.
 
 Standalone `.xvi`, `.tm2` and legacy `.mdl` files keep working as before.
+When an imported picture actually contains transparency, its alpha is
+wired into the material automatically (and the SFC alpha seeds the
+material's Alpha default) — see the track section for the alpha-test
+gate that applies to Genki materials.
+
+## KB2 track (course) import
+
+KB2 courses are split into many small section dats (Haruna: entries
+5359–5593) that carry no textures themselves; the texture banks live in
+separate dats around and inside the section range (positions vary per
+course), and sections address bank pictures by SFC texture group/index.
+Use the importer's **KB2 track range** mode: pick any dat in the course
+folder, set the first/last section entries, and the importer resolves
+each texture group to its bank dat in the range, decodes the bank
+pictures once, and builds every section under one `track_<first>_<last>`
+root (material/empty names are prefixed per section so they cannot
+collide). Tiling UVs outside [0, 1] are preserved as-is. Bank pictures
+are GS-swizzled in the file (PictFormat byte 16/48 instead of the car
+TIM2s' 0); the decoder de-swizzles those automatically. Track import is
+KB2-only for now and import-only (no track export). Each section dat
+holds two `0IVX` models — the first is the section's high LOD, the
+second its low LOD (same geometry, roughly half the triangles); the
+importer's **LOD** option selects Both (default), High or Low (the
+track root is then named `track_<first>_<last>_high`/`_low`).
+
+Texture alpha: when a picture contains transparency and the SFC's GS
+alpha test is enabled (the usual case for foliage/sign cutouts), the
+texture's alpha output is automatically connected to the Principled
+BSDF's Alpha input, so cutout parts render correctly with no manual
+node work (rendering stays on Blender's default Dithered/cutout mode).
+Materials whose SFC disables the alpha test — e.g. road textures whose
+palettes carry graded alpha bytes the game ignores — stay opaque, as
+in-game. Untextured materials take the SFC alpha as their Alpha default.
 
 ## Kaido Battle 1 / TXR Drift support
 

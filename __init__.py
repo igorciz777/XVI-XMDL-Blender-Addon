@@ -4,6 +4,7 @@ Packaging metadata lives in blender_manifest.toml (Blender 5.0+ extension);
 there is no bl_info. See README.md for install instructions.
 """
 
+import os
 import traceback
 
 import bpy
@@ -41,11 +42,64 @@ class ImportXVI(Operator, ImportHelper):
         default=False,
     )
 
+    import_mode: EnumProperty(
+        name="Import mode",
+        description="File(s): import the selected file(s). KB2 track: "
+                    "import every section dat in a BUILD_OUT entry range "
+                    "with its external texture banks",
+        items=(
+            ("FILE", "File(s)", "Import the selected file(s)"),
+            ("KB2_TRACK", "KB2 track range",
+             "Import every KB2 course section in the entry range (same "
+             "folder as the selected file), resolving the texture banks "
+             "stored in separate dats around the sections"),
+        ),
+        default="FILE",
+    )
+
+    track_first: IntProperty(
+        name="Track first entry",
+        description="First BUILD_OUT entry of the KB2 track (e.g. Haruna "
+                    "sections start at 5359)",
+        default=5359,
+        min=0,
+    )
+
+    track_last: IntProperty(
+        name="Track last entry",
+        description="Last BUILD_OUT entry of the KB2 track (e.g. Haruna "
+                    "sections end at 5593)",
+        default=5593,
+        min=0,
+    )
+
+    lod: EnumProperty(
+        name="LOD",
+        description="For containers holding two 0IVX models (KB2 track "
+                    "sections): the first model is the high LOD and the "
+                    "second is the low LOD of the same section. Both "
+                    "imports every model (default)",
+        items=(
+            ("BOTH", "Both LODs", "Import all 0IVX models"),
+            ("HIGH", "High LOD", "Import only the first 0IVX model "
+             "(high LOD) of two-model containers"),
+            ("LOW", "Low LOD", "Import only the second 0IVX model "
+             "(low LOD) of two-model containers"),
+        ),
+        default="BOTH",
+    )
+
     def execute(self, context: Context) -> set[str]:
         from . import import_xvi
         try:
-            import_xvi.main(self.filepath, self.files, self.clear_scene,
-                            self.post_kb2_face_generation)
+            if self.import_mode == "KB2_TRACK":
+                import_xvi.import_track(os.path.dirname(self.filepath),
+                                        self.track_first, self.track_last,
+                                        self.clear_scene, lod=self.lod)
+            else:
+                import_xvi.main(self.filepath, self.files,
+                                self.clear_scene,
+                                self.post_kb2_face_generation, lod=self.lod)
         except Exception as e:
             traceback.print_exc()
             self.report({'ERROR'}, str(e))

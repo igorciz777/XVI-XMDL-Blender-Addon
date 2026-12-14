@@ -588,6 +588,97 @@ def test_texture_group_mode():
     print("texture group mode ok")
 
 
+def test_track_banks():
+    # KB2 course sections carry no textures; banks are separate dats.
+    # Verified mappings (group maxima over each whole course vs bank
+    # picture counts): Haruna 5359..5593 (g0 max 99 -> 5357 sub0's 100
+    # pics; g1 max 66 -> 5427 sub3's 67 pics, decoys 6/43 rejected),
+    # next course 5599..5833 (g1 max 65 -> 5667's 66), block at 9327
+    # (g0 max 149 -> 9330 sub0's 150; g1 max 25 -> 9331 sub3's 26).
+    container, _, _, _, _ = load_addon()
+    r = container.resolve_track_banks
+    assert r({0: 99, 1: 66},
+             [(5357, 0, 100), (5357, 2, 6), (5358, 3, 43), (5427, 3, 67)]) == \
+        {0: (5357, 0, 100), 1: (5427, 3, 67)}
+    assert r({0: 99, 1: 65}, [(5597, 0, 100), (5667, 3, 66)]) == \
+        {0: (5597, 0, 100), 1: (5667, 3, 66)}
+    assert r({0: 149, 1: 25},
+             [(9330, 0, 150), (9330, 2, 6), (9331, 3, 26)]) == \
+        {0: (9330, 0, 150), 1: (9331, 3, 26)}
+    assert r({0: 99}, [(5357, 0, 100)]) == {0: (5357, 0, 100)}
+    assert r({2: 50}, [(5357, 0, 100)]) == {2: (5357, 0, 100)}
+    assert r({0: 200}, [(5357, 0, 100)]) == {}
+    # Header-only refs walk on a real Haruna section (5359 sub0: 15
+    # textured SFCs, all group 0, indices 0..98).
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sample = os.path.join(root, "game-dumps",
+                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+                          "BUILD_OUT", "00005359.dat")
+    if os.path.exists(sample):
+        subs = container.parse_container(open(sample, "rb").read())
+        refs = container.track_texture_refs(subs[0])
+        assert len(refs) == 15, refs
+        assert all(g == 0 for g, _ in refs) and max(i for _, i in refs) == 98, refs
+        print("track banks ok (incl. real 5359 refs)")
+    else:
+        print("track banks ok (real sample skipped)")
+
+
+def test_swizzled_pictures():
+    # GS-swizzled bank pictures (PictFormat != 0): permute a synthetic
+    # linear picture into storage order with the decoder's own position
+    # table and check the gated decode route restores it exactly.
+    _, _, tim2, _, _ = load_addon()
+    w = h = 32
+    rgba = bytes(v for y in range(h) for x in range(w)
+                 for v in ((x * 7 + y * 13) % 256,) * 3 + (255,))
+    seg = bytearray(tim2.encode_picture(w, h, rgba, tim2.PSM_T8))
+    pos = tim2._swizzle_positions(w, h, tim2.PSM_T8)
+    img = bytes(seg[128:128 + w * h])
+    seg[128:128 + w * h] = bytes(img[pos[s]] for s in range(w * h))
+    seg[16] = 48  # PictFormat: T8 swizzled
+    dec = tim2.decode_tim2_pictures(tim2.encode_tim2([bytes(seg)]))
+    assert dec[0][2] == rgba
+    # PictFormat 0 stays linear even for the same storage bytes.
+    seg2 = bytearray(seg)
+    seg2[16] = 0
+    dec2 = tim2.decode_tim2_pictures(tim2.encode_tim2([bytes(seg2)]))
+    assert dec2[0][2] != rgba
+    # Real Haruna bank pic 23 (256x128 T4 checkerboard): alternating
+    # pure black/white squares after de-swizzling.
+    container, _, _, _, _ = load_addon()
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sample = os.path.join(root, "game-dumps",
+                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+                          "BUILD_OUT", "00005357.dat")
+    if os.path.exists(sample):
+        subs = container.parse_container(open(sample, "rb").read())
+        _, _, rgba23 = tim2.decode_tim2_pictures(subs[0])[23]
+
+        def px(x, y):
+            o = (y * 256 + x) * 4
+            return tuple(rgba23[o:o + 4])
+        assert px(8, 100) == (255, 255, 255, 255), px(8, 100)
+        assert px(24, 100) == (0, 0, 0, 255), px(24, 100)
+        # Real OMP sign pic 33 (5427 sub3, 128x64 T4): yellow letter
+        # stroke vs black counter/background and white border.
+        subs1 = container.parse_container(open(os.path.join(
+            root, "game-dumps",
+            "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+            "BUILD_OUT", "00005427.dat"), "rb").read())
+        _, _, rgba33 = tim2.decode_tim2_pictures(subs1[3])[33]
+
+        def px33(x, y):
+            o = (y * 128 + x) * 4
+            return tuple(rgba33[o:o + 4])
+        assert px33(64, 32) == (243, 237, 20, 255), px33(64, 32)
+        assert px33(32, 32) == (0, 0, 0, 255), px33(32, 32)
+        assert px33(8, 8) == (255, 255, 255, 255), px33(8, 8)
+        print("swizzled pictures ok (synthetic + real pic23 checkerboard + pic33 OMP)")
+    else:
+        print("swizzled pictures ok (synthetic only)")
+
+
 if __name__ == "__main__":
     test_container()
     test_tim2()
@@ -607,4 +698,6 @@ if __name__ == "__main__":
     test_txr3_car()
     test_kb3_popup_headlights()
     test_texture_group_mode()
+    test_track_banks()
+    test_swizzled_pictures()
     print("ALL OK")

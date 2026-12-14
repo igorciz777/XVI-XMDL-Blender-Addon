@@ -17,8 +17,13 @@ depending on the format byte and steps pictures by their total size):
   u16 at +6 is the picture count. KB2 car textures are commonly
   packed this way (dozens of frames per TIM2 file).
 
-Pixel data is stored linearly in KB2 TIM2s (not GS-swizzled); this was
-checked by neighbour smoothness against the swizzled layouts.
+Pixel data is stored linearly in KB2 car TIM2s (PictFormat byte +16 = 0;
+checked by neighbour smoothness). KB2 course/track bank TIM2s instead
+write PictFormat 16 (T4) / 48 (T8) and are GS-swizzled; those pictures
+are de-swizzled in _decode_pic via _swizzle_positions (reference
+algorithms: Dageron's UnSwizzle4X for T4, piken's Unswizzle8 for T8;
+verified on Haruna bank pictures — "OMP"/"TRD" sign text, checkerboard
+pic 23, sky pic 83).
 """
 
 import struct
@@ -97,6 +102,55 @@ def _pic_psm(data, pic_off, npix=0, image_size=0):
     return tex0, psm
 
 
+# GS-swizzle de-interleaving for bank pictures (PictFormat != 0).
+# T4: Dageron's UnSwizzle4X (via gta.nick7.com / Fireboyd78 gist).
+# T8: piken's Unswizzle8 (ResHax topic 696, from ps2linux ezSwizzle).
+# Both scatter storage pixel -> image pixel; tables are cached per size.
+_SWIZZLE_TABLES = {}
+_INTERLACE4 = (0x00, 0x10, 0x02, 0x12, 0x11, 0x01, 0x13, 0x03)
+_MATRIX4 = (0, 1, -1, 0)
+_TILE4 = (4, -4)
+
+
+def _swizzle_positions(width, height, psm):
+    """pos[storage_pixel] = image_pixel for a GS-swizzled T4/T8 picture."""
+    key = (width, height, psm)
+    tab = _SWIZZLE_TABLES.get(key)
+    if tab is not None:
+        return tab
+    tab = [0] * (width * height)
+    if psm == PSM_T4:
+        # Requires width % 32 == 0 and height % 16 == 0 (checked by caller);
+        # source stride MW == width then.
+        for y in range(height):
+            odd = y & 1
+            num1 = (y // 4) & 1
+            yy = y + _MATRIX4[y % 4]
+            row_base = (y - 1) * width if odd else y * width
+            for x in range(width):
+                num4 = (x // 4) % 4 + (4 if odd else 0)
+                i = (_INTERLACE4[num4] + (x * 4) % 16
+                     + (x // 16) * 32 + row_base)
+                xx = x + num1 * _TILE4[(x // 4) & 1]
+                j = yy * width + xx
+                if 0 <= i < len(tab) and 0 <= j < len(tab):
+                    tab[i] = j
+    else:  # PSM_T8
+        for y in range(height):
+            block_y = (y & ~0xF) * width
+            swap = (((y + 2) >> 2) & 1) * 4
+            pos_y = (((y & ~3) >> 1) + (y & 1)) & 7
+            col_base = pos_y * width * 2
+            byte_y = (y >> 1) & 1
+            for x in range(width):
+                src = (block_y + (x & ~0xF) * 2 + col_base
+                       + ((x + swap) & 7) * 4 + byte_y + ((x >> 2) & 2))
+                if 0 <= src < len(tab):
+                    tab[src] = y * width + x
+    _SWIZZLE_TABLES[key] = tab
+    return tab
+
+
 def _decode_pic(data, pic_off):
     """Return (width, height, rgba_bytes) for one picture, or None."""
     total, clut_size, image_size = struct.unpack_from("<III", data, pic_off)
@@ -123,14 +177,30 @@ def _decode_pic(data, pic_off):
     def put(px, r, g, b, a):
         rgba[px * 4:px * 4 + 4] = bytes((r, g, b, 255 if a == 0x80 else a))
 
+    # GS-swizzled pictures (KB2 course banks): PictFormat byte +16 is
+    # 16 (T4) / 48 (T8) here instead of 0. Small pictures Genki writes
+    # with PictFormat 0 are linear even in bank files. Dimension guards
+    # follow the reference algorithms (T4: w%32, h%16; T8: w%16, h%4).
+    pos = None
+    if data[pic_off + 16] != 0:
+        if psm == PSM_T4 and width % 32 == 0 and height % 16 == 0:
+            pos = _swizzle_positions(width, height, psm)
+        elif psm == PSM_T8 and width % 16 == 0 and height % 4 == 0:
+            pos = _swizzle_positions(width, height, psm)
+
     if psm == PSM_T8 and colors:
-        for px in range(npix):
-            rgba[px * 4:px * 4 + 4] = bytes(colors[img[px] % len(colors)])
+        if pos is not None:
+            for px in range(npix):
+                rgba[pos[px] * 4:pos[px] * 4 + 4] = bytes(colors[img[px] % len(colors)])
+        else:
+            for px in range(npix):
+                rgba[px * 4:px * 4 + 4] = bytes(colors[img[px] % len(colors)])
     elif psm == PSM_T4 and colors:
         for px in range(npix):
             byte = img[px // 2]
             idx = (byte >> 4) if px % 2 else (byte & 0xF)
-            rgba[px * 4:px * 4 + 4] = bytes(colors[idx % len(colors)])
+            dst = pos[px] if pos is not None else px
+            rgba[dst * 4:dst * 4 + 4] = bytes(colors[idx % len(colors)])
     elif psm == PSM_CT32:
         for px in range(npix):
             r, g, b, a = img[px * 4:px * 4 + 4]

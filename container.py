@@ -61,6 +61,59 @@ def texture_group_mode(subs, max_group):
 # min_group >= 1, 3 of them without the usual trailing zero subfile).
 
 
+def resolve_track_banks(group_max_index, candidates):
+    """Assign texture banks to SFC texture groups for a KB2 course/track.
+
+    Course sections reference bank pictures by (group, index) but the
+    banks live in separate dats around the sections (their positions vary
+    per course; verified on Haruna entries 5359..5593, the next course
+    5599..5833, and the block at 9327). candidates is a list of
+    (entry, sub_index, pic_count) for every TIM2/bare-stream subfile in
+    texture-only dats across the course range. Each group is assigned the
+    smallest unused candidate whose picture count exceeds the group's
+    maximum used index (best fit; ties go to the earliest candidate).
+    Returns {group: (entry, sub_index, pic_count)} for resolved groups."""
+    resolved = {}
+    used = set()
+    for group in sorted(group_max_index):
+        best = None
+        for ci, cand in enumerate(candidates):
+            if ci in used or cand[2] <= group_max_index[group]:
+                continue
+            if best is None or cand[2] < candidates[best][2]:
+                best = ci
+        if best is not None:
+            used.add(best)
+            resolved[group] = candidates[best]
+    return resolved
+
+
+def track_texture_refs(model_bytes):
+    """(texGroup, texIndex) of every textured SFC in one 0IVX model,
+    walking SFC headers only (chunk payloads are skipped by size)."""
+    import io
+    import struct as _struct
+
+    from .utilities.binary_reader import BinaryReader
+    from .xvi import XVI_Header, XVI_meshHeader, XVI_subMeshHeader
+
+    br = BinaryReader(io.BytesIO(model_bytes))
+    hdr = XVI_Header(br)
+    refs = []
+    for _ in range(hdr.meshCount):
+        mesh_header = XVI_meshHeader(br)
+        for _ in range(mesh_header.submeshCount):
+            sub = XVI_subMeshHeader(br, hdr.xmdl_version, hdr.norm_version)
+            if sub.textured:
+                refs.append((sub.texGroup, sub.texIndex))
+            for _ in range(sub.chunkCount):
+                start = br.tell()
+                word0 = _struct.unpack_from("<I", model_bytes, start)[0]
+                br.seek((word0 & 0x7FFF) * (word0 >> 24) + start + 16, 0)
+            br.seek(16, 1)
+    return refs
+
+
 def build_container(subfiles):
     """Pack subfiles into a KB2 .dat container (16-byte aligned)."""
     count = len(subfiles)

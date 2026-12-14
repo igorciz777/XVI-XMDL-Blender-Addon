@@ -1,3 +1,4 @@
+import io
 import os
 import struct
 from math import radians
@@ -6,7 +7,7 @@ import bpy
 import bmesh
 from mathutils import Euler, Matrix, Vector
 
-from .container import parse_container
+from .container import parse_container, resolve_track_banks, track_texture_refs
 from .mdl import MDL
 from .tim2 import clamp_u_transform, clamp_v_transform, decode_pictures, gs_uv_transform, is_picture_stream, picture_headers_any
 from .utilities.binary_reader import BinaryReader
@@ -48,6 +49,10 @@ def make_image(decoded, name):
     import array
     image.pixels.foreach_set(array.array("f", (b / 255.0 for b in flipped)))
     image.update()
+    # Remember whether any pixel is actually transparent, so material
+    # creation can link texture alpha only when it matters.
+    _alpha_vals = set(rgba[3::4])
+    image["xmdl_has_alpha"] = bool(_alpha_vals) and min(_alpha_vals) < 255
     return image
 
 
@@ -94,7 +99,7 @@ def _obj_game_matrix(info):
             @ Matrix.Diagonal((scale[0], scale[1], scale[2], 1.0)))
 
 
-def build_xvi(data, filename, textures=None):
+def build_xvi(data, filename, textures=None, name_prefix=""):
     textures = textures or {}
     # Blender objects are rotated +90 deg about X relative to game space
     # (see the mesh objects below); OBJ local matrices are conjugated by
@@ -106,7 +111,7 @@ def build_xvi(data, filename, textures=None):
     empties = []
     for mesh_xvi in range(len(data.positions)):  # len(data.positions)
 
-        empty = _new_empty("mesh_" + str(mesh_xvi))
+        empty = _new_empty(name_prefix + "mesh_" + str(mesh_xvi))
         empty.parent = parent
         empties.append(empty)
 
@@ -251,6 +256,10 @@ def build_xvi(data, filename, textures=None):
                 if bsdf:
                     bsdf.inputs['Base Color'].default_value = (
                         subMeshMaterial[0], subMeshMaterial[1], subMeshMaterial[2], subMeshMaterial[3])
+                    # SFC alpha as the Alpha default (a texture-alpha link
+                    # below overrides it when the picture has transparency).
+                    bsdf.inputs['Alpha'].default_value = max(
+                        0.0, min(1.0, subMeshMaterial[3]))
 
                 if subMeshSfc:
                     material.xmdl_tex_group = subMeshSfc["texGroup"]
@@ -268,6 +277,18 @@ def build_xvi(data, filename, textures=None):
                         tex_node = material.node_tree.nodes.new('ShaderNodeTexImage')
                         tex_node.image = image
                         material.node_tree.links.new(bsdf.inputs['Base Color'], tex_node.outputs['Color'])
+                        # Wire texture alpha only when the SFC enables
+                        # the GS alpha test (gsTest at SFC word22, ATE =
+                        # bit0; 160-byte headers). Materials with ATE off
+                        # (e.g. Haruna road pic98, whose palette alphas
+                        # are a graded ramp) render opaque in-game.
+                        alpha_test = True
+                        if not subMeshSfc.get("isKb3"):
+                            _words = subMeshSfc.get("headerWords") or []
+                            if len(_words) > 22:
+                                alpha_test = bool(_words[22] & 1)
+                        if image.get("xmdl_has_alpha") and alpha_test:
+                            material.node_tree.links.new(bsdf.inputs['Alpha'], tex_node.outputs['Alpha'])
 
             # Remember which attribute packets the source chunks carried and
             # the SFC header template words, for a 1:1 export. The parser
@@ -433,7 +454,7 @@ def build_mdl(data, filename):
         mesh.materials.append(material)
 
 
-def import_container(raw, filename, game_face_generation):
+def import_container(raw, filename, game_face_generation, lod="BOTH"):
     """KB2/KB1/RBC1/KB3 .dat container: import every 0IVX model subfile,
     decode TIM2 subfiles to images (one per picture), and link them to
     materials by SFC texture group/index. Group registration differs by
@@ -489,6 +510,11 @@ def import_container(raw, filename, game_face_generation):
         "M" if sub[:4] == b"0IVX"
         else "T" if (sub[:4] == b"TIM2" or is_picture_stream(sub))
         else "X" + sub.hex() for sub in subs)
+    # Two-model containers are LOD pairs (KB2 track sections: first
+    # model high LOD, second low LOD — verified by vertex counts and
+    # identical bounding boxes); honour the LOD choice there only.
+    if lod in ("HIGH", "LOW") and len(models) == 2:
+        models = [models[0] if lod == "HIGH" else models[1]]
     for si, xvi in models:
         root_name = "%s_sub%d" % (filename, si)
         build_xvi(xvi, root_name, textures)
@@ -497,7 +523,92 @@ def import_container(raw, filename, game_face_generation):
             root["xvi_sub_template"] = template
 
 
-def main(filepath, files, clear_scene, game_face_generation):
+def import_track(folder, first, last, clear_scene, lod="BOTH"):
+    """KB2 course/track import: every section dat in the BUILD_OUT entry
+    range first..last (each holds 0IVX models and no textures), with the
+    texture banks resolved from texture-only dats across the range
+    (banks sit a few entries before the sections and interleaved inside
+    the range; positions vary per course — see
+    container.resolve_track_banks). Sections are built under one root
+    empty; bank pictures are decoded once and shared. KB2 strip packets
+    carry no ADC joins, so face generation is never post-KB2 here.
+
+    Each section dat holds two 0IVX models: the first is the high LOD,
+    the second the low LOD of the same section (verified: first model
+    always has more vertices/triangles at identical bounding box).
+    lod="HIGH"/"LOW" imports only that model per section; bank
+    resolution still uses references from both (banks are shared)."""
+    if clear_scene:
+        _clear_scene()
+    if last < first:
+        raise ValueError("KB2 track range %d..%d is empty" % (first, last))
+    if lod not in ("BOTH", "HIGH", "LOW"):
+        raise ValueError("unknown LOD %r" % (lod,))
+
+    group_max = {}
+    models = []      # (entry, sub_index, model_bytes)
+    candidates = []  # (entry, sub_index, pic_count)
+    bank_bytes = {}  # (entry, sub_index) -> subfile bytes
+    for entry in range(max(0, first - 5), last + 1):
+        path = os.path.join(folder, "%08d.dat" % entry)
+        if not os.path.exists(path):
+            continue
+        with open(path, "rb") as f:
+            subs = parse_container(f.read())
+        if not subs:
+            continue
+        has_model = any(s[:4] == b"0IVX" for s in subs)
+        if has_model and entry >= first:
+            model_ord = 0
+            for si, sub in enumerate(subs):
+                if sub[:4] != b"0IVX":
+                    continue
+                want = (lod == "BOTH" or (lod == "HIGH" and model_ord == 0)
+                        or (lod == "LOW" and model_ord == 1))
+                model_ord += 1
+                if want:
+                    models.append((entry, si, sub))
+                for group, index in track_texture_refs(sub):
+                    if index > group_max.get(group, -1):
+                        group_max[group] = index
+        elif not has_model:
+            for si, sub in enumerate(subs):
+                if sub[:4] == b"TIM2" or is_picture_stream(sub):
+                    n = len(picture_headers_any(sub))
+                    if n:
+                        candidates.append((entry, si, n))
+                        bank_bytes[(entry, si)] = sub
+
+    resolved = resolve_track_banks(group_max, candidates)
+    print("KB2 track %d..%d lod=%s: %d section models, group maxima %s, banks %s"
+          % (first, last, lod, len(models), group_max, resolved))
+    textures = {}
+    for group, (entry, si, _n) in sorted(resolved.items()):
+        data_bytes = bank_bytes[(entry, si)]
+        images = make_tim2_images(data_bytes, "trackbank_g%d_e%d" % (group, entry))
+        _stash_tim2_props(images, data_bytes)
+        for pi, image in enumerate(images):
+            if image:
+                textures[(group, pi)] = image
+    for group in sorted(group_max):
+        if group not in resolved:
+            print("KB2 track: no bank found for texture group %d "
+                  "(max index %d); those surfaces stay colour-only"
+                  % (group, group_max[group]))
+
+    suffix = "" if lod == "BOTH" else "_" + lod.lower()
+    track_root = _new_empty("track_%d_%d%s" % (first, last, suffix))
+    for entry, si, sub in models:
+        xvi = XVI(BinaryReader(io.BytesIO(sub)), False)
+        root_name = "track_%d_sub%d" % (entry, si)
+        build_xvi(xvi, root_name, textures, name_prefix="t%d_%d_" % (entry, si))
+        root = bpy.data.objects.get(root_name)
+        if root is not None:
+            root.parent = track_root
+    return track_root
+
+
+def main(filepath, files, clear_scene, game_face_generation, lod="BOTH"):
     import io
     if clear_scene:
         _clear_scene()
@@ -522,7 +633,7 @@ def main(filepath, files, clear_scene, game_face_generation):
 
         subs = parse_container(raw)
         if subs is not None and any(s[:4] in (b"0IVX", b"TIM2") for s in subs):
-            import_container(raw, filename, game_face_generation)
+            import_container(raw, filename, game_face_generation, lod=lod)
         elif header == b"0IVX":
             xvi = XVI(BinaryReader(io.BytesIO(raw)), game_face_generation)
             build_xvi(xvi, filename)
