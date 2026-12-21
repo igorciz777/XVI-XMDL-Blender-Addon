@@ -5,7 +5,8 @@ single ACT. Each material slot becomes an SFC whose triangle strips are
 encoded as VU1 packets (CMD 0x68 positions, 0x64 UV, 0x6D normals, 0x6E
 colours), matching the chunk layout found in Kaido Battle 2 files:
 strips of at most 50 vertices, 0x6C bounding-box packet carrying the
-winding sign (+/-1.0), and a 16-byte zero terminator after the last chunk.
+winding sign (+/-1.0 in the 0x6C packet and its flag in header word 2),
+and a 16-byte DMA RET tag (0x60000000) after the last chunk.
 """
 
 import struct
@@ -163,11 +164,12 @@ def _encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005),
             payload = bytearray()
             for c in corners:
                 nx, ny, nz = c[2] or (0.0, 0.0, 0.0)
+                nw = c[4] if len(c) > 4 and c[4] is not None else 32767
                 payload += struct.pack("<4h",
                                        round(max(-1.0, min(1.0, nx)) * 32767),
                                        round(max(-1.0, min(1.0, ny)) * 32767),
                                        round(max(-1.0, min(1.0, nz)) * 32767),
-                                       32767)
+                                       max(-32768, min(32767, int(nw))))
             _packet(stream, slots[2], n, CMD_NORMAL, bytes(payload))
     has_color = any(c[3] is not None for c in corners)
     if has_color:
@@ -190,7 +192,12 @@ def _encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005),
         _packet(stream, 0x0404, 0, CMD_1)
     while len(stream) % 16:
         stream.append(0)
-    header = struct.pack("<IIII", (16 << 24) | (len(stream) // 16), 0, 0, n)
+    # Chunk header is a 128-bit DMA CNT tag: QWC, ADDR(0), and the two
+    # tag-data words sent to VIF before the QWC data. word2 is the
+    # face-direction flag (1 when the strip uses reversed winding), word3
+    # is the vertex count.
+    header = struct.pack("<IIII", (16 << 24) | (len(stream) // 16), 0,
+                         1 if winding < 0 else 0, n)
     return header + bytes(stream)
 
 
@@ -209,26 +216,40 @@ def _bbox4(verts):
 
 
 def _sfc_header(flags, tex_word, rgba, rgba2, vert_count, chunk_count,
-                strip_qwords, bbox_min, bbox_max, textured, template=None):
-    words = [flags, 0, 0, tex_word]
-    words += list(rgba) + list(rgba2)
-    words += [1.0, 1.0, 1.0, 50, 0x3C, 0, 0x0A, 0]
-    if textured:
-        words += [0x3FC00A, 0xFC, 0x5080D]
+                strip_qwords, bbox_min, bbox_max, textured, template=None,
+                template_full=None):
+    if template_full is not None and len(template_full) >= 40:
+        # Full 40-word header snapshot from the source SFC: keep every field
+        # the exporter does not compute itself (material colour 2 at words
+        # 8..11, words 12..14, the 0x8000 bit at word 24, word 31, etc.)
+        # because the renderer reads several of them directly.
+        words = [int(w) & 0xFFFFFFFF for w in template_full[:40]]
     else:
-        words += [0, 0, 0x50000]
-    words += [0, 0, 0, 0, 0]
-    words += [vert_count, chunk_count, strip_qwords - 1, 0]
-    words += list(bbox_min) + list(bbox_max)
-    if template is not None:
-        # Source-file words 0,1,15,16,18,20,21,22,26 (flags, GS prim/clamp/
-        # alpha templates, ...). The game reads several of these directly
-        # (XVI_DrawModel::buildMatPacket in SLKA_251.46) and normalizes the
-        # rest in preConvertion, so verbatim reuse is the safe 1:1 path.
-        (words[0], words[1], words[15], words[16], words[18],
-         words[20], words[21], words[22], words[26]) = template
-    elif textured:
-        words[26] = 1.0
+        words = [flags, 0, 0, tex_word]
+        words += list(rgba) + list(rgba2)
+        words += [1.0, 1.0, 1.0, 50, 0x3C, 0, 0x0A, 0]
+        if textured:
+            words += [0x3FC00A, 0xFC, 0x5080D]
+        else:
+            words += [0, 0, 0x50000]
+        words += [0, 0, 0, 0, 0]
+        words += [vert_count, chunk_count, strip_qwords - 1, 0]
+        words += list(bbox_min) + list(bbox_max)
+        if template is not None:
+            # Legacy 9-word template (only source words 0,1,15,16,18,20,
+            # 21,22,26): old .blend files without xmdl_sfc_words.
+            (words[0], words[1], words[15], words[16], words[18],
+             words[20], words[21], words[22], words[26]) = template
+        elif textured:
+            words[26] = 1.0
+    # Patch only computed fields; preserve the rest of the header template.
+    tex_low = (words[3] & 0xFF) if template_full is not None else 0
+    words[3] = tex_low | (tex_word & 0xFFFFFF00)
+    words[4:8] = list(rgba)
+    words[28] = vert_count
+    words[29] = chunk_count
+    words[30] = strip_qwords - 1
+    words[32:40] = list(bbox_min) + list(bbox_max)
     return struct.pack("<40I", *[_float_bits(w) if isinstance(w, float)
                                   else w & 0xFFFFFFFF for w in words])
 
@@ -323,7 +344,10 @@ def encode_sfc(sfc, layout="kb2"):
                                        slots=(0x8004, 0x8005, 0x8006, 0xC007)))
         else:
             chunks.append(encode_chunk(strip, -1.0 if flipped else 1.0))
-    strip_data = b"".join(chunks) + b"\x00" * 16  # terminator qword
+    # Strip data is a chain of DMA CNT tags; it must end with a 16-byte
+    # DMA RET tag (0x60000000) returning to the draw chain that called it
+    # with a CALL tag. A zero qword (REFE) ends the whole DMA transfer.
+    strip_data = b"".join(chunks) + struct.pack("<I", 0x60000000) + b"\x00" * 12
     bbox_min, bbox_max = _bbox4(all_pos)
     if layout == "kb3":
         header = _sfc_header_kb3(sfc, vert_count, len(chunks), len(strip_data) // 16,
@@ -333,7 +357,8 @@ def encode_sfc(sfc, layout="kb2"):
         tex_word = ((sfc["texIndex"] & 0xFFFF) << 16) | ((sfc["texGroup"] & 0xFF) << 8)
         header = _sfc_header(flags, tex_word, sfc["material"], (0.0, 0.0, 0.0, 1.0),
                              vert_count, len(chunks), len(strip_data) // 16,
-                             bbox_min, bbox_max, sfc["textured"], sfc.get("template"))
+                             bbox_min, bbox_max, sfc["textured"], sfc.get("template"),
+                             sfc.get("template_full"))
     return header + strip_data
 
 
@@ -345,7 +370,10 @@ def encode_obj(obj, layout="kb2"):
     # are derived from the SFC flags by the game at load, so don't set them.
     flags = (0x10 if geo else 0) | (1 if has_parent else 0)
     word3 = (3 if geo else 0) | (0x10000 if has_parent else 0)
-    words = [flags, 0, 0, word3, obj["parent"] if has_parent else 0, 0, 0, 0]
+    # word1 is the OBJ user id: the game looks up car parts by it
+    # (WBR2_DatWork::getUserOBJ); part ids like 1, 0x39, 0x90 must survive.
+    words = [flags, int(obj.get("id", 0)) & 0xFFFFFFFF, 0, word3,
+             obj["parent"] if has_parent else 0, 0, 0, 0]
     words += list(obj["translation"]) + [1.0]
     words += list(obj["rotation"]) + [1.0]
     words += list(obj["scale"]) + [_float_bits(1.0)]
@@ -444,6 +472,7 @@ def _mesh_sfcs(obj, game_matrix, pos_matrix=None):
     color_attr = None
     if hasattr(mesh, "color_attributes") and mesh.color_attributes.active_color:
         color_attr = mesh.color_attributes.active_color
+    nw_attr = mesh.attributes.get("xmdl_nw") if hasattr(mesh, "attributes") else None
 
     # Per-material import metadata: which attribute packets to write
     # (xmdl_packet_mask; -1 = derive from the mesh as-is) and the source
@@ -491,11 +520,14 @@ def _mesh_sfcs(obj, game_matrix, pos_matrix=None):
                 mat_template[mi] = tuple(int(v) for v in tmpl)
             tmpl_a = getattr(material, "xmdl_sfc_words", None)
             tmpl_b = getattr(material, "xmdl_sfc_words_b", None)
+            # Signed 32-bit storage: word31/bbox words can have bit31 set, so
+            # only the flags word (always non-negative, default -1) is the
+            # validity check. Convert back to unsigned bit patterns.
             if tmpl_a is not None and tmpl_b is not None \
                     and len(tmpl_a) == 32 and len(tmpl_b) == 12 \
-                    and tmpl_a[0] >= 0 and tmpl_b[0] >= 0:
-                mat_template_full[mi] = tuple(int(v) for v in tmpl_a) + \
-                    tuple(int(v) for v in tmpl_b)
+                    and tmpl_a[0] >= 0:
+                mat_template_full[mi] = tuple(int(v) & 0xFFFFFFFF for v in tmpl_a) + \
+                    tuple(int(v) & 0xFFFFFFFF for v in tmpl_b)
 
     corner_index = {}
     corners = []
@@ -514,14 +546,19 @@ def _mesh_sfcs(obj, game_matrix, pos_matrix=None):
             color = tuple(entry.color)
         n_out = xform_normal(n) if (mask < 0 or mask & 2) else None
         n_key = tuple(round(x, 5) for x in n) if n_out is not None else None
-        key = (vi, uv, n_key, color)
+        nw = 32767
+        if nw_attr is not None:
+            nw = int(nw_attr.data[vi].value)
+            if nw == 0:  # geometry added after import gets the attribute default 0
+                nw = 32767
+        key = (vi, uv, n_key, color, nw)
         idx = corner_index.get(key)
         if idx is None:
             idx = len(corners)
             corner_index[key] = idx
             co = mesh.vertices[vi].co
             pos = tuple(pos_matrix @ co) if pos_matrix is not None else tuple(co)
-            corners.append((pos, uv, n_out, color))
+            corners.append((pos, uv, n_out, color, nw))
         return idx
 
     by_material = {}
@@ -613,6 +650,12 @@ def collect_export_objs(use_selection, layout="kb2"):
             template = str(value)
             break
 
+    # Drop the importer's synthetic root empty (flagged at import; it can
+    # have several children when the source model has multiple top-level
+    # OBJs). Keep the old single-child identity-root heuristic for scenes
+    # imported by older addon versions.
+    while nodes and nodes[0].type == 'EMPTY' and nodes[0].get("xvi_import_root"):
+        nodes.pop(0)
     identity = Matrix.Identity(4)
     while len(nodes) > 1 and nodes[0].type == 'EMPTY' \
             and nodes[0].matrix_local == identity:
@@ -621,6 +664,22 @@ def collect_export_objs(use_selection, layout="kb2"):
         nodes.pop(0)
 
     conv = Matrix.Rotation(radians(90), 4, 'X')
+    # Preserve imported OBJ user ids (game looks car parts up by this);
+    # new objects get fresh ids above the highest imported one.
+    stashed_ids = {}
+    max_id = -1
+    for node in nodes:
+        value = node.get("xmdl_obj_id")
+        if value is not None:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = None
+        if value is not None:
+            stashed_ids[id(node)] = value
+            if value > max_id:
+                max_id = value
+    next_id = max_id + 1
     index_of = {}
     by_node = {}
     objs = []
@@ -644,7 +703,12 @@ def collect_export_objs(use_selection, layout="kb2"):
                 rotation = tuple(
                     struct.unpack("<f", struct.pack("<I", int(h, 16)))[0]
                     for h in str(raw).split(","))
+        node_id = stashed_ids.get(id(node))
+        if node_id is None:
+            node_id = next_id
+            next_id += 1
         entry = {
+            "id": node_id,
             "parent": index_of.get(id(parent), -1) if parent else -1,
             "translation": tuple(trans),
             "rotation": rotation,

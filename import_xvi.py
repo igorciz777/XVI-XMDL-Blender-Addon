@@ -107,6 +107,10 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
     conv = Matrix.Rotation(radians(90), 4, 'X')
 
     parent = _new_empty(filename)
+    # Synthetic import root only groups the file's OBJ empties; export drops
+    # it (models may have several top-level OBJs, so it cannot be inferred
+    # from the child count alone).
+    parent["xvi_import_root"] = True
 
     empties = []
     for mesh_xvi in range(len(data.positions)):  # len(data.positions)
@@ -117,6 +121,9 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
 
         info = data.objInfo[mesh_xvi] if getattr(data, "objInfo", None) else None
         if info:
+            # User OBJ id (word at +0x4) is looked up by the game (getUserOBJ);
+            # stash it so export keeps each car part's lookup id.
+            empty["xmdl_obj_id"] = int(info.get("id", 0))
             local = conv @ _obj_game_matrix(info) @ conv.inverted()
             loc, quat, scl = local.decompose()
             empty.location = loc
@@ -144,6 +151,7 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
         meshTexCoords = data.texCoords[mesh_xvi]
         meshTexCoords2 = data.texCoords2[mesh_xvi]
         meshNormals = data.normals[mesh_xvi]
+        meshNormalsW = data.normalsW[mesh_xvi] if getattr(data, "normalsW", None) else []
         meshColors = data.colors[mesh_xvi] if getattr(data, "colors", None) else []
         meshFaces = data.faces[mesh_xvi]
         meshMaterials = data.materials[mesh_xvi]
@@ -163,6 +171,7 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
             subMeshTexCoords = meshTexCoords[submesh]
             subMeshTexCoords2 = meshTexCoords2[submesh]
             subMeshNormals = meshNormals[submesh]
+            subMeshNormalsW = meshNormalsW[submesh] if submesh < len(meshNormalsW) else []
             subMeshColors = meshColors[submesh] if submesh < len(meshColors) else []
             subMeshFaces = meshFaces[submesh]
             subMeshMaterial = meshMaterials[submesh]
@@ -243,6 +252,16 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                 for vi, col in enumerate(subMeshColors):
                     layer.data[vi].color = col
 
+            # 4th short of each 0x6D normal (per-vertex scalar, 32767 in most
+            # files; e.g. 4096/2048 in some). Preserve when it is not the
+            # default so export writes the original value back.
+            if len(subMeshNormalsW) == len(subMeshPositions) \
+                    and any(w != 32767 for w in subMeshNormalsW) \
+                    and hasattr(mesh, "attributes"):
+                attr = mesh.attributes.new(name="xmdl_nw", type='INT', domain='POINT')
+                for vi, w in enumerate(subMeshNormalsW):
+                    attr.data[vi].value = int(w)
+
             material = bpy.data.materials.get(empty.name + "_" + str(submesh))
             if not material:
                 material = bpy.data.materials.new(empty.name + "_" + str(submesh))
@@ -291,33 +310,39 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                             material.node_tree.links.new(bsdf.inputs['Alpha'], tex_node.outputs['Alpha'])
 
             # Remember which attribute packets the source chunks carried and
-            # the SFC header template words, for a 1:1 export. The parser
-            # fills missing uv/normal/color data with placeholders
-            # ([0,0,0] 3-tuples, zero normals, [1,1,1,1] colors), which is
-            # how absence is detected here.
+            # the SFC header template words, for a 1:1 export. The parser now
+            # records the exact VIF packet presence per chunk (packetMask);
+            # the value heuristics are kept as a fallback for old data.
             if subMeshSfc is not None:
-                mask = 0
-                if any(len(uv) == 2 for uv in subMeshTexCoords):
-                    mask |= 1
-                if any(any(abs(c) > 1e-6 for c in n) for n in subMeshNormals):
-                    mask |= 2
-                if any(list(c) != [1, 1, 1, 1] for c in subMeshColors):
-                    mask |= 4
+                mask = subMeshSfc.get("packetMask")
+                if mask is None:
+                    mask = 0
+                    if any(len(uv) == 2 for uv in subMeshTexCoords):
+                        mask |= 1
+                    if any(any(abs(c) > 1e-6 for c in n) for n in subMeshNormals):
+                        mask |= 2
+                    if any(list(c) != [1, 1, 1, 1] for c in subMeshColors):
+                        mask |= 4
                 material.xmdl_packet_mask = mask
                 words = subMeshSfc.get("headerWords")
                 if words:
                     template = (
                         words[0], words[1], words[15], words[16], words[18],
                         words[20], words[21], words[22], words[26])
-                    # IntVectorProperty elements are signed 32-bit; skip
-                    # templates with high-bit words (export synthesizes then).
                     if all(w <= 0x7FFFFFFF for w in template):
                         material.xmdl_sfc_template = template
-                    if len(words) >= 44:
-                        full = tuple(words[:44])
-                        if all(w <= 0x7FFFFFFF for w in full):
-                            material.xmdl_sfc_words = full[:32]
-                            material.xmdl_sfc_words_b = full[32:]
+                    if len(words) >= 40:
+                        full = list(words[:44])
+                        if len(full) < 44:
+                            full += [0] * (44 - len(full))
+                        # IntVectorProperty elements are signed 32-bit; store
+                        # high-bit words (negative floats, word31 etc) as
+                        # two's-complement signed values.
+                        signed = tuple(
+                            w - 0x100000000 if w >= 0x80000000 else w
+                            for w in full)
+                        material.xmdl_sfc_words = signed[:32]
+                        material.xmdl_sfc_words_b = signed[32:]
 
             mesh.materials.append(material)
 

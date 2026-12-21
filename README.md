@@ -129,16 +129,24 @@ the import root empty).
 - Geometry container at +0x50 (SFC count at +0x5c, bbox min/max at +0x60/+0x70),
   then SFC records.
 - SFC (0xa0 B header): flags (+0, bit 0x20 = textured), texture group/index
-  in the word at +0xc, two material RGBAs at +0x10/+0x20, vertex count at
-  +0x70, chunk count at +0x74, strip size (16-byte units − 1) at +0x78,
-  bbox min/max Vector4s at +0x80/+0x90. Strip data follows and ends with a
-  16-byte zero terminator.
-- Strip chunk: 16-byte header (u32 qword count in the low bits × 16 in the
-  top byte = stream bytes, two zero words, vertex count), then VU1 packets
-  `u16 immediate, u8 num, u8 cmd`: `0x01` markers, `0x6C` bbox (min Vector4
-  with winding ±1.0 in w, max + `0x8000|count`), `0x68` positions (f32),
-  `0x64` UV (f32), `0x6D` normals (s16 xyz + s16 divisor), `0x6E` RGBA bytes,
-  `0x17` end, `0x01`. KB2 strips never exceed **50 vertices**.
+  in the word at +0xc (byte 1 = group, u16 at +0xe = index), two material
+  RGBAs at +0x10/+0x20, vertex count at +0x70, chunk count at +0x74, strip
+  size (16-byte units − 1) at +0x78, bbox min/max Vector4s at +0x80/+0x90.
+  Strip data follows and ends with a 16-byte **DMA RET tag (0x60000000 +
+  zeros)** — the draw chain calls this SFC chain with a DMA CALL tag, so a
+  zero terminator (REFE) would wrongly end the whole draw transfer.
+- Strip chunk: 16-byte **DMA CNT tag**: u32 QWC/16 + tag id 1 in word 0,
+  word 1 = 0 (ADDR), word 2 = face-direction flag (1 = reversed winding,
+  matching the 0x6C winding sign), word 3 = vertex count. Then VIF packets
+  `u16 immediate, u8 num, u8 cmd`: `0x01` STCYCL markers, `0x6C` bbox (min
+  Vector4 with winding ±1.0 in w, max + `0x8000|count`), `0x68` positions
+  (f32), `0x64` UV (f32), `0x6D` normals (s16 xyz + s16 extra scalar, 32767
+  in most files), `0x6E` RGBA bytes, `0x17` MSCNT, `0x01`. KB2 strips never
+  exceed **50 vertices**.
+- The full 40-word SFC header template is preserved through Blender material
+  properties on export (second material colour, word 24 0x8000 bit, word 31,
+  texture-word low byte, ...), as are OBJ user ids (+0x4, looked up by the
+  game's `getUserOBJ`) and exact per-SFC VIF packet presence.
 
 ## Export
 

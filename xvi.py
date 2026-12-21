@@ -150,7 +150,8 @@ class XVI_chunk(object):
         reverseFaceDir = False
 
         self.dataLength = br.readUInt()
-        br.seek(8, 1)  # ???
+        br.seek(4, 1)  # +0x4 unknown (0)
+        self.headerFaceFlag = br.readUInt()  # +0x8: face-direction flag (1 = reversed winding)
         self.count = br.readUInt()
         self.dataLength = (self.dataLength & 0x7FFF) * (self.dataLength >> 24) + br.tell()
 
@@ -159,9 +160,13 @@ class XVI_chunk(object):
         self.chunkTexCoords = []
         self.chunkTexCoords2 = []
         self.chunkNormals = []
+        self.chunkNormalW = []
         self.chunkColors = []
         self.chunkFaces = []
         self.chunkFacesDir = []
+        self.hasUV = False
+        self.hasNormals = False
+        self.hasColors = False
 
         if post_kb2_face_generation == True:
             # 0x68 (y value and 0xFFFFFFFE reset)
@@ -219,10 +224,12 @@ class XVI_chunk(object):
                             index += 1
 
                 elif CMD == 0x64:  # TexCoords
+                    self.hasUV = True
                     for i in range(NUM):
                         self.chunkTexCoords.append([br.readFloat(), br.readFloat()])
 
                 elif CMD == 0x65:  # TexCoords
+                    self.hasUV = True
                     for i in range(NUM):
                         self.chunkTexCoords.append([br.readShort() / 4096, br.readShort() / 4096])
 
@@ -269,6 +276,7 @@ class XVI_chunk(object):
                         br.seek(6, 1)
 
                 elif CMD == 0x6A:  # Normals
+                    self.hasNormals = True
                     for i in range(NUM):
                         self.chunkNormals.append(
                             Vector((br.readByte() / 127, br.readByte() / 127, br.readByte() / 127)).normalized())
@@ -296,17 +304,22 @@ class XVI_chunk(object):
                 elif CMD == 0x6D:  # Normals (Pre-Tokyo Xtreme Racer Drift 2) and Texture Coordinates
 
                     if xmdl_version == "00.2" and norm_version == "00.2":
+                        self.hasNormals = True
                         for i in range(NUM):  # Normals (Pre-Tokyo Xtreme Racer Drift 2)
                             self.chunkNormals.append(Vector(
                                 (br.readShortToFloat(), br.readShortToFloat(), br.readShortToFloat())).normalized())
-                            normalDivisor = br.readShort()
+                            # 4th short is an extra per-vertex normal scalar (32767 in
+                            # most files, other values e.g. 4096 preserved for export).
+                            self.chunkNormalW.append(br.readShort())
 
                     elif xmdl_version == "00.1" and norm_version == "00.1":
+                        self.hasUV = True
                         for i in range(NUM):  # Texture Coordinates
                             self.chunkTexCoords.append([br.readShort() / 32767 * 8, br.readShort() / 32767 * 8])
                             self.chunkTexCoords2.append([br.readShort() / 32767, br.readShort() / 32767])
 
                 elif CMD == 0x6E:
+                    self.hasColors = True
                     resetFlags = []
                     for i in range(NUM):
                         resetFlags.append([br.readUByte(), br.readUByte(), br.readUByte(), br.readUByte()])
@@ -367,6 +380,7 @@ class XVI(object):
         self.texCoords = []
         self.texCoords2 = []
         self.normals = []
+        self.normalsW = []
         self.colors = []
         self.faces = []
         self.materials = []
@@ -395,6 +409,7 @@ class XVI(object):
             meshTexCoords = []
             meshTexCoords2 = []
             meshNormals = []
+            meshNormalsW = []
             meshColors = []
             meshFaces = []
             meshMaterials = []
@@ -409,7 +424,7 @@ class XVI(object):
                 print("submesh position " + str(b) + " : " + str(br.tell()))
                 self.xvi_submeshHeader = XVI_subMeshHeader(br, self.xvi_header.xmdl_version,
                                                            self.xvi_header.norm_version)
-                meshSfcInfo.append({
+                sfc_info = {
                     "flags": self.xvi_submeshHeader.flags,
                     "texGroup": self.xvi_submeshHeader.texGroup,
                     "texIndex": self.xvi_submeshHeader.texIndex,
@@ -419,15 +434,18 @@ class XVI(object):
                     "bboxMin": self.xvi_submeshHeader.bboxMin,
                     "bboxMax": self.xvi_submeshHeader.bboxMax,
                     "headerWords": self.xvi_submeshHeader.words,
-                })
+                }
+                meshSfcInfo.append(sfc_info)
 
                 subMeshPositions = []
                 subMeshTexCoords = []
                 subMeshTexCoords2 = []
                 subMeshNormals = []
+                subMeshNormalsW = []
                 subMeshColors = []
                 subMeshFaces = []
                 subMeshFacesDirection = []
+                packetMask = 0
 
                 index = 0
 
@@ -457,14 +475,26 @@ class XVI(object):
                     if not xvi_chunk.chunkNormals:
                         for i in range(xvi_chunk.count):
                             subMeshNormals.append([0, 0, 0])
+                            subMeshNormalsW.append(32767)
                     else:
                         subMeshNormals.extend(xvi_chunk.chunkNormals)
+                        if len(xvi_chunk.chunkNormalW) == len(xvi_chunk.chunkNormals):
+                            subMeshNormalsW.extend(xvi_chunk.chunkNormalW)
+                        else:
+                            subMeshNormalsW.extend([32767] * len(xvi_chunk.chunkNormals))
 
                     if not xvi_chunk.chunkColors:
                         for i in range(xvi_chunk.count):
                             subMeshColors.append([1, 1, 1, 1])
                     else:
                         subMeshColors.extend(xvi_chunk.chunkColors)
+
+                    if xvi_chunk.hasUV:
+                        packetMask |= 1
+                    if xvi_chunk.hasNormals:
+                        packetMask |= 2
+                    if xvi_chunk.hasColors:
+                        packetMask |= 4
 
                     subMeshFaces.extend(xvi_chunk.chunkFaces)
                     subMeshFaces.append(65535)
@@ -473,12 +503,14 @@ class XVI(object):
 
                     index = len(subMeshPositions)
 
-                br.seek(16, 1)
+                sfc_info["packetMask"] = packetMask
+                br.seek(16, 1)  # DMA RET terminator tag (0x60000000)
 
                 meshPositions.append(subMeshPositions)
                 meshTexCoords.append(subMeshTexCoords)
                 meshTexCoords2.append(subMeshTexCoords2)
                 meshNormals.append(subMeshNormals)
+                meshNormalsW.append(subMeshNormalsW)
                 meshColors.append(subMeshColors)
                 meshFaces.append(strip_to_triangle(subMeshFaces, subMeshFacesDirection))
                 meshMaterials.append([self.xvi_submeshHeader.r, self.xvi_submeshHeader.g, self.xvi_submeshHeader.b,
@@ -488,6 +520,7 @@ class XVI(object):
             self.texCoords.append(meshTexCoords)
             self.texCoords2.append(meshTexCoords2)
             self.normals.append(meshNormals)
+            self.normalsW.append(meshNormalsW)
             self.colors.append(meshColors)
             self.faces.append(meshFaces)
             self.materials.append(meshMaterials)

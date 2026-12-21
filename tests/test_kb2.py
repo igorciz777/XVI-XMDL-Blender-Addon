@@ -149,6 +149,68 @@ def test_export_roundtrip():
     print("export roundtrip ok, strips:", [len(s) for s in strips])
 
 
+def test_export_dma_and_header_fidelity():
+    _, export_xvi, _, XVI, BinaryReader = load_addon()
+
+    # Chunk header: DMA CNT tag with face-direction flag at word2 matching
+    # the 0x6C winding sign, and normal scalar (4th short) preserved.
+    corners = [
+        ((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0), 4096),
+        ((1.0, 0.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0), 4096),
+        ((0.0, 1.0, 0.0), (0.0, 1.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0), 4096),
+    ]
+    chunk = export_xvi._encode_chunk(corners, winding=-1.0)
+    w0, w1, w2, w3 = struct.unpack_from("<4I", chunk, 0)
+    assert w0 == (16 << 24) | ((len(chunk) - 16) // 16)
+    assert w1 == 0 and w2 == 1 and w3 == 3
+
+    # SFC data must end with the 16-byte DMA RET tag (0x60000000), not zeros.
+    template = [0] * 40
+    template[0] = 0x404A3
+    template[1] = 0x8400
+    template[3] = (0x00010200 | 0xFF)  # low byte must survive too
+    template[4:8] = [0x3F800000] * 4
+    template[8:12] = [0x3F800000, 0x3F4CCCCD, 0x3E99999A, 0x3F800000]
+    template[12:15] = [0x3F800000] * 3
+    template[24] = 0x8000
+    template[26] = 0x3F800000
+    template[31] = 0xC1019622  # high-bit word (negative float bits)
+    sfc = {
+        "material": (1.0, 1.0, 1.0, 1.0),
+        "texGroup": 2, "texIndex": 3, "textured": True,
+        "template_full": tuple(template),
+        "strips": [(corners, True)],
+    }
+    objs = [{
+        "id": 0x39,
+        "parent": -1,
+        "translation": (0.0, 0.0, 0.0),
+        "rotation": (0.0, 0.0, 0.0),
+        "scale": (1.0, 1.0, 1.0),
+        "sfcs": [sfc],
+    }]
+    data = export_xvi.build_xvi(objs)
+    # Locate the SFC strip data: ends 16 bytes before the model's trailing pad.
+    # Parse with the addon's own parser and check all preserved fields.
+    xvi = XVI(BinaryReader(io.BytesIO(data)), False)
+    assert xvi.objInfo[0]["id"] == 0x39, xvi.objInfo[0]["id"]
+    info = xvi.sfcInfo[0][0]
+    hw = info["headerWords"]
+    assert hw[1] == 0x8400, hex(hw[1])
+    assert hw[3] == 0x000302FF, hex(hw[3])  # low byte 0xFF kept, group/index updated
+    assert hw[8:11] == template[8:11], (hw[8:11], template[8:11])
+    assert hw[24] == 0x8000, hex(hw[24])
+    assert hw[31] == 0xC1019622, hex(hw[31])
+    assert info["packetMask"] == 7, info["packetMask"]  # uv + normals + colors
+    assert xvi.normalsW[0][0][0] == 4096, xvi.normalsW[0][0][0]
+    assert xvi.faces[0][0], "no faces parsed"
+    # Last 16 bytes of SFC strip data: RET tag.
+    # encode_sfc directly to keep the check simple and independent of padding.
+    raw_sfc = export_xvi.encode_sfc(sfc)
+    assert raw_sfc[-16:] == struct.pack("<I", 0x60000000) + b"\x00" * 12
+    print("export DMA/header fidelity ok")
+
+
 def test_real_kb2_sample():
     _, _, _, XVI, BinaryReader = load_addon()
     container, _, _, _, _ = load_addon()
@@ -684,6 +746,7 @@ if __name__ == "__main__":
     test_tim2()
     test_tim2_multipic_real()
     test_export_roundtrip()
+    test_export_dma_and_header_fidelity()
     test_real_kb2_sample()
     test_tim2_encode()
     test_tim2_encode_real()
