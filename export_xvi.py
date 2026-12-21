@@ -27,6 +27,7 @@ CMD_BBOX = 0x6C
 CMD_END = 0x17
 
 MAX_STRIP_VERTS = 50  # hard limit observed in every KB2 chunk
+_TX_WIND_NEG = struct.unpack("<f", struct.pack("<I", 0xBF800001))[0]
 
 
 def _cyclic_equal(a, b):
@@ -98,7 +99,8 @@ def _packet(stream, immediate, num, cmd, payload=b""):
 
 def _encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005),
                   uv_mode="f32", normal_mode="s16", slot5="color",
-                  clear_y=False, terminator=True):
+                  clear_y=False, terminator=True, first_cycle=0x0202,
+                  bbox_x=None):
     """Shared chunk writer for all layouts.
     corners: [(pos3, uv2|None, normal3|None, color4|None), ...]
     slots: packet immediates (position, UV, normal, color).
@@ -116,10 +118,24 @@ def _encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005),
     mn = [min(p[k] for p in positions) for k in range(3)]
     mx = [max(p[k] for p in positions) for k in range(3)]
     stream = bytearray()
-    _packet(stream, 0x0202, 0, CMD_1)
-    _packet(stream, 0x8000, 2, CMD_BBOX,
-            struct.pack("<4f3fI", mn[0], mn[1], mn[2], winding,
-                        mx[0], mx[1], mx[2], 0x8000 | n))
+    _packet(stream, first_cycle, 0, CMD_1)
+    if bbox_x is None:
+        _packet(stream, 0x8000, 2, CMD_BBOX,
+                struct.pack("<4f3fI", mn[0], mn[1], mn[2], winding,
+                            mx[0], mx[1], mx[2], 0x8000 | n))
+    else:
+        # TXR3 (SB01) 0x6C packet: 4 vectors (64 bytes) with count and
+        # winding markers in rows 0/3 and bbox min/max in rows 1/2:
+        #   row0/3: [0x8000|n, X (row0 with bit 15 set), 0x412, winding]
+        #   row1/2: [min/max xyz, 1.0]
+        # X is constant per SFC: 0x30164000 | (0x80000 if flags&0x20) |
+        # (0x200000 if flags&0x10).
+        wf = _TX_WIND_NEG if winding < 0 else 1.0
+        payload = struct.pack("<3If", 0x8000 | n, bbox_x | 0x8000, 0x412, wf)
+        payload += struct.pack("<4f", mn[0], mn[1], mn[2], 1.0)
+        payload += struct.pack("<4f", mx[0], mx[1], mx[2], 1.0)
+        payload += struct.pack("<3If", 0x8000 | n, bbox_x, 0x412, wf)
+        _packet(stream, 0x8000, 4, CMD_BBOX, payload)
     _packet(stream, 0x0104, 0, CMD_1)
     if clear_y:
         pos_payload = bytearray()
@@ -202,9 +218,28 @@ def _encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005),
 
 
 def encode_chunk(corners, winding=1.0, slots=(0x8002, 0x8003, 0x8004, 0xC005)):
-    """KB2/TXR3 chunk (float UVs 0x64, s16 normals 0x6D). TXR3 uses slots
-    (0x8004, 0x8005, 0x8006, 0xC007) per its retail chunks."""
+    """KB2 chunk (float UVs 0x64, s16 normals 0x6D, 0x0202 first STCYCL,
+    2-vector 0x6C bbox)."""
     return _encode_chunk(corners, winding, slots=slots)
+
+
+def encode_chunk_txr3(corners, winding=1.0, x_const=0x30164000):
+    """TXR3 (SB01) chunk: first STCYCL 0x0404, 4-vector 0x6C bbox carrying
+    the per-SFC X constant and winding marker, slots (0x8004, 0x8005,
+    0x8006, 0xC007) per retail TXR3 chunks."""
+    return _encode_chunk(corners, winding,
+                         slots=(0x8004, 0x8005, 0x8006, 0xC007),
+                         first_cycle=0x0404, bbox_x=x_const)
+
+
+def _txr3_x_const(flags):
+    """Per-SFC constant stored in TXR3 0x6C rows 0/3 (word 1)."""
+    x = 0x30164000
+    if flags & 0x20:
+        x |= 0x80000
+    if flags & 0x10:
+        x |= 0x200000
+    return x
 
 
 def _bbox4(verts):
@@ -332,6 +367,15 @@ def encode_sfc(sfc, layout="kb2"):
     chunks = []
     vert_count = 0
     all_pos = []
+    txr3_flags = None
+    if layout == "txr3":
+        tf = sfc.get("template_full")
+        if tf and len(tf) >= 1:
+            txr3_flags = int(tf[0]) & 0xFFFFFFFF
+        elif sfc.get("template") is not None:
+            txr3_flags = int(sfc["template"][0]) & 0xFFFFFFFF
+        if txr3_flags is None:
+            txr3_flags = 0x404A3 if sfc["textured"] else 0x11
     for strip, flipped in sfc["strips"]:
         vert_count += len(strip)
         all_pos += [c[0] for c in strip]
@@ -340,8 +384,8 @@ def encode_sfc(sfc, layout="kb2"):
         elif layout == "rbc1":
             chunks.append(encode_chunk_rbc1(strip, -1.0 if flipped else 1.0))
         elif layout == "txr3":
-            chunks.append(encode_chunk(strip, -1.0 if flipped else 1.0,
-                                       slots=(0x8004, 0x8005, 0x8006, 0xC007)))
+            chunks.append(encode_chunk_txr3(strip, -1.0 if flipped else 1.0,
+                                            _txr3_x_const(txr3_flags)))
         else:
             chunks.append(encode_chunk(strip, -1.0 if flipped else 1.0))
     # Strip data is a chain of DMA CNT tags; it must end with a 16-byte

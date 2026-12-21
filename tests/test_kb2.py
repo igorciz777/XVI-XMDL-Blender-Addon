@@ -211,6 +211,58 @@ def test_export_dma_and_header_fidelity():
     print("export DMA/header fidelity ok")
 
 
+def test_txr3_export_format():
+    _, export_xvi, _, _, _ = load_addon()
+    corners = [
+        ((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)),
+        ((1.0, 0.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)),
+        ((0.0, 1.0, 0.0), (0.0, 1.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)),
+    ]
+    template = [0] * 40
+    template[0] = 0x60128
+    template[1] = 0x8000
+    template[4:8] = [0x3F800000] * 4
+    template[28:32] = [3, 1, 6, 0]
+    sfc = {
+        "material": (1.0, 1.0, 1.0, 1.0),
+        "texGroup": 0, "texIndex": 1, "textured": True,
+        "template_full": tuple(template),
+        "strips": [(corners, True)],
+    }
+    data = export_xvi.encode_sfc(sfc, layout="txr3")
+    assert data[-16:] == struct.pack("<I", 0x60000000) + b"\x00" * 12
+    dw, w1, face, vc = struct.unpack_from("<4I", data, 0xA0)
+    assert face == 1 and vc == 3, (face, vc)
+    stream = data[0xA0 + 16:]
+    q = 0
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, u & 0xFFFF) == (1, 0x0404), hex(u)
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6C, 4, 0x8000), hex(u)
+    vals = struct.unpack_from("<16I", stream, q); q += 64
+    # flags 0x60128 has bit 0x20 -> X = 0x30164000 | 0x80000 = 0x301e4000
+    assert vals[0] == 0x8003 and vals[12] == 0x8003, (hex(vals[0]), hex(vals[12]))
+    assert vals[1] == 0x301EC000 and vals[13] == 0x301E4000, (hex(vals[1]), hex(vals[13]))
+    assert vals[2] == 0x412 and vals[14] == 0x412
+    assert struct.unpack("<f", struct.pack("<I", vals[3]))[0] < -1.0
+    assert vals[3] == vals[15]  # winding in both marker rows
+    # STCYCL + packet immediates for the attribute packets
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, u & 0xFFFF) == (1, 0x0104), hex(u)
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x68, 3, 0x8004), hex(u)
+    q += 36
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x64, 3, 0x8005), hex(u)
+    q += 24
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6D, 3, 0x8006), hex(u)
+    q += 24
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6E, 3, 0xC007), hex(u)
+    print("txr3 export format ok")
+
+
 def test_real_kb2_sample():
     _, _, _, XVI, BinaryReader = load_addon()
     container, _, _, _, _ = load_addon()
@@ -747,6 +799,7 @@ if __name__ == "__main__":
     test_tim2_multipic_real()
     test_export_roundtrip()
     test_export_dma_and_header_fidelity()
+    test_txr3_export_format()
     test_real_kb2_sample()
     test_tim2_encode()
     test_tim2_encode_real()

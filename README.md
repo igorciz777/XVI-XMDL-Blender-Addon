@@ -78,9 +78,16 @@ by `max(texGroup) == number of TIM2 subfiles` (`container.texture_group_mode`).
 
 ## Tokyo Xtreme Racer 3 support
 
-TXR3 car dats use KB2 versions/headers/packets (with TXR3 VU slot
-immediates 4/5/6) and a single TIM2 subfile whose pictures are addressed
-by global index (texture group always 0). Light-part SFCs additionally
+TXR3 car dats use KB2 versions/headers and a single TIM2 subfile whose
+pictures are addressed by global index (texture group always 0). Strip
+chunks differ from KB2 in their VIF stream: first STCYCL is `0x0404`, the
+attribute UNPACK slots are `0x8004`/`0x8005`/`0x8006` (colors `0xC007`),
+and the `0x6C` packet is 4 vectors (64 bytes): rows 0/3 are markers holding
+`0x8000|count`, the per-SFC constant X (`0x30164000 | (0x80000 if flags &
+0x20) | (0x200000 if flags & 0x10)`), `0x412` and the winding sign
+(`-1.0000001` bits `0xbf800001` for reversed strips), while rows 1/2 hold
+bbox min/max with w=1.0. The SFC strip data still ends with the DMA RET tag
+`0x60000000`. Light-part SFCs additionally
 carry a GS CLAMP V window (SFC words 20/21) offset inside a taller buffer
 (e.g. a 16px lamp picture in a 64px buffer at row 48) — the importer
 applies that window (`tim2.clamp_v_transform`) and stamps it on the
