@@ -437,7 +437,15 @@ class XVI_chunk(object):
                     """
 
                 else:
-                    print("UNKNOWN : " + str(CMD))
+                    # Unknown packet-family command: we cannot know its
+                    # payload size, so stop parsing this chunk. The caller
+                    # seeks past the chunk length after the loop.
+                    print("UNKNOWN packet command: " + str(CMD))
+                    break
+        else:
+            # Completely unknown command (not STCYCL, END, or packet
+            # family): cannot know payload size, stop parsing this chunk.
+            print("UNKNOWN command: " + str(CMD))
         br.seek(self.dataLength, SeekOrigin.START)  # test
 
 

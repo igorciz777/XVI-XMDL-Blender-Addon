@@ -255,7 +255,17 @@ class MDL_chunk(object):
                         index += 1                    
                     
                 else:
-                    print("UNKNOWN : " + str(CMD))
+                    # Unknown packet command: we cannot know its payload
+                    # size, so stop parsing this chunk. The caller seeks
+                    # past the chunk length after the loop.
+                    print("UNKNOWN packet command: " + str(CMD))
+                    break
+            else:
+                # Completely unknown command (not STCYCL, END, or packet
+                # family): we cannot know its payload size, so stop parsing
+                # this chunk.
+                print("UNKNOWN command: " + str(CMD))
+                break
         
         br.seek(self.dataLength, SeekOrigin.START) # test
 

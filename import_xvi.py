@@ -63,6 +63,14 @@ def make_image(decoded, name):
     return image
 
 
+def _is_stub_picture(hdr):
+    """True when a picture header describes a header-only stub slot:
+    no image payload, or a total size of 48 bytes or less (KB3 shared
+    texture placeholders)."""
+    return bool(hdr) and (hdr["image_size"] == 0
+                          or hdr["total_size"] <= 48)
+
+
 def make_tim2_images(data_bytes, name):
     """One Blender image per TIM2 picture (index-aligned, None entries kept).
     Handles both TIM2 files and KB3 bare picture streams."""
@@ -76,9 +84,7 @@ def make_tim2_images(data_bytes, name):
             images.append(make_image(pic, "%s_p%d" % (name, pi)))
         else:
             hdr = headers[pi] if pi < len(headers) else None
-            is_stub = bool(hdr) and (hdr["image_size"] == 0
-                                     or hdr["total_size"] <= 48)
-            if is_stub:
+            if _is_stub_picture(hdr):
                 print("Stub TIM2 picture %d in %s" % (pi, name))
             else:
                 print("Unsupported TIM2 picture %d in %s" % (pi, name))
@@ -606,8 +612,7 @@ def _import_leaf_container(subs, name_token, filename, game_face_generation,
                 group = bare_group
                 headers = picture_headers_any(sub)
                 for pi, (image, hdr) in enumerate(zip(tim2_images, headers)):
-                    if image is None or hdr["image_size"] == 0 \
-                            or hdr["total_size"] <= 48:
+                    if image is None or _is_stub_picture(hdr):
                         off = hdr["offset"]
                         total = hdr["total_size"]
                         if total > 0 and off + total <= len(sub):
