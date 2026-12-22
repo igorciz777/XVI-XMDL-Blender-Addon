@@ -32,6 +32,23 @@ def stats():
     return len(meshes), sum(len(o.data.polygons) for o in meshes), len(bpy.data.images)
 
 
+def alpha_linked_materials():
+    linked = []
+    for mat in bpy.data.materials:
+        if not mat.node_tree:
+            continue
+        bsdf = next((n for n in mat.node_tree.nodes
+                     if n.type == 'BSDF_PRINCIPLED'), None)
+        if bsdf and bsdf.inputs['Alpha'].links:
+            words = getattr(mat, "xmdl_sfc_words", None)
+            # Texture alpha may only be wired when the SFC GS alpha test
+            # (ATE = word22 bit 0) is enabled.
+            assert words is not None and len(words) > 22 \
+                and (int(words[22]) & 1), mat.name
+            linked.append(mat.name)
+    return linked
+
+
 def main():
     assert os.path.isdir(SAMPLE_DIR), "sample folder missing: " + SAMPLE_DIR
     addon = load_addon()
@@ -54,12 +71,17 @@ def main():
         st = stats()
         m, p, i = expected[fn]
         assert st == (m, p, i), (fn, st, expected[fn])
+        # The sample car's textured SFCs all have GS alpha test disabled
+        # (their palette alpha channel is not a cutout mask), so no
+        # material may be wired semi-transparent.
+        assert not alpha_linked_materials(), (fn, alpha_linked_materials()[:5])
         bpy.ops.export_scene.xvi_data(filepath=out, wrap_dat=True, target_game="KB3")
         assert os.path.getsize(out) == os.path.getsize(src), (
             fn, os.path.getsize(src), os.path.getsize(out))
         bpy.ops.wm.read_factory_settings(use_empty=True)
         bpy.ops.import_scene.xvi_data(filepath=out, post_kb2_face_generation=True)
         assert stats() == st, (fn, stats(), st)
+        assert not alpha_linked_materials(), (fn, alpha_linked_materials()[:5])
         print("KB3 ROUNDTRIP", fn, st[0], st[1], st[2], "size", os.path.getsize(out))
 
     # Import the whole car LOD set (all dats) and export all roots: one

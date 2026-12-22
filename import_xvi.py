@@ -349,14 +349,15 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                         material.node_tree.links.new(bsdf.inputs['Base Color'], tex_node.outputs['Color'])
                         # Wire texture alpha only when the SFC enables
                         # the GS alpha test (gsTest at SFC word22, ATE =
-                        # bit0; 160-byte headers). Materials with ATE off
-                        # (e.g. Haruna road pic98, whose palette alphas
-                        # are a graded ramp) render opaque in-game.
+                        # bit0; also true in KB3's 208-byte header, where
+                        # words 16..27 keep the GS register block).
+                        # Materials with ATE off (e.g. Haruna road pic98
+                        # or KB3 livery pictures whose palette alpha is
+                        # otherwise ignored) render opaque in-game.
                         alpha_test = True
-                        if not subMeshSfc.get("isKb3"):
-                            _words = subMeshSfc.get("headerWords") or []
-                            if len(_words) > 22:
-                                alpha_test = bool(_words[22] & 1)
+                        _words = subMeshSfc.get("headerWords") or []
+                        if len(_words) > 22:
+                            alpha_test = bool(_words[22] & 1)
                         if image.get("xmdl_has_alpha") and alpha_test:
                             material.node_tree.links.new(bsdf.inputs['Alpha'], tex_node.outputs['Alpha'])
 
