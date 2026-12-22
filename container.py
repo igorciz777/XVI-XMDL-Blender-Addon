@@ -9,20 +9,27 @@ only thing a reader may rely on (header padding size varies).
 
 import struct
 
+from .format_enums import (ChunkHeader, ContainerLimit, SeekOrigin,
+                           SubfileMagic, TextureGroupMode)
+
 
 def parse_container(data):
     """Return a list of subfile bytes, or None if data is not a container."""
-    if len(data) < 8:
+    if len(data) < ContainerLimit.MIN_BYTES:
         return None
     count = struct.unpack_from("<I", data, 0)[0]
-    if count == 0 or count > 512 or 4 + 4 * count > len(data):
+    header_end = (ContainerLimit.COUNT_BYTES
+                  + ContainerLimit.OFFSET_BYTES * count)
+    if (count == 0 or count > ContainerLimit.MAX_SUBFILES
+            or header_end > len(data)):
         return None
-    offsets = struct.unpack_from("<%dI" % count, data, 4)
-    if offsets[0] < 4 + 4 * count or offsets[-1] >= len(data):
+    offsets = struct.unpack_from("<%dI" % count, data, ContainerLimit.COUNT_BYTES)
+    if (offsets[0] < header_end
+            or offsets[-1] >= len(data)):
         return None
     if any(offsets[i] >= offsets[i + 1] for i in range(count - 1)):
         return None
-    if any(o % 16 for o in offsets):
+    if any(o % ContainerLimit.ALIGNMENT for o in offsets):
         return None
     return [data[offsets[i]:offsets[i + 1] if i + 1 < count else len(data)]
             for i in range(count)]
@@ -34,19 +41,19 @@ def texture_group_mode(subs, max_group):
     KB2/RBC1 register each TIM2 subfile at group = its ordinal among
     TIM2 subfiles (0-based), so the maximum group in use is at most
     tim2_count-1. Kaido Battle 1 registers them at group = ordinal+1
-    (equivalently the container subfile index when TIM2s are packed
-    directly after the model; verified in SLPM_652.46's
-    getTextureEnv(u8@SFC+0xd, u16@SFC+0xe) slot lookup plus the
-    per-picture UV/artwork correspondence on SLUS_212.36 entry 4999),
-    so group 0 is never assigned from the car dat (shared/runtime
-    textures, colour only) and max_group == tim2_count. Containers
-    without TIM2 subfiles (KB3 bare picture streams) are "bare"."""
-    tim2_count = sum(1 for s in subs if s[:4] == b"TIM2")
+    (non-TIM2 placeholder subfiles don't count; verified in
+    SLPM_652.46's getTextureEnv(u8@SFC+0xd, u16@SFC+0xe) slot lookup
+    plus the per-picture UV/artwork correspondence on SLUS_212.36
+    entries 4999 and 4494..4498), so group 0 is never assigned from the
+    car dat (shared/runtime textures, colour only) and max_group ==
+    tim2_count. Containers without TIM2 subfiles (KB3 bare picture
+    streams) are "bare"."""
+    tim2_count = sum(1 for s in subs if s[:4] == SubfileMagic.TEXTURE)
     if tim2_count == 0:
-        return "bare"
+        return TextureGroupMode.BARE
     if max_group == tim2_count:
-        return "subfile"
-    return "ordinal"
+        return TextureGroupMode.SUBFILE
+    return TextureGroupMode.ORDINAL
 
 
 # Scan basis (2026-12, header-only walk of both dump sets, car-like dats =
@@ -109,27 +116,58 @@ def track_texture_refs(model_bytes):
             for _ in range(sub.chunkCount):
                 start = br.tell()
                 word0 = _struct.unpack_from("<I", model_bytes, start)[0]
-                br.seek((word0 & 0x7FFF) * (word0 >> 24) + start + 16, 0)
-            br.seek(16, 1)
+                qwc = word0 & ChunkHeader.QWC_MASK
+                br.seek(qwc * (word0 >> ChunkHeader.SIZE_SHIFT)
+                        + start + ChunkHeader.HEADER_BYTES, 0)
+            br.seek(ChunkHeader.HEADER_BYTES, SeekOrigin.CURRENT)
     return refs
 
 
-def build_container(subfiles):
-    """Pack subfiles into a KB2 .dat container (16-byte aligned)."""
+def container_leaves(data):
+    """Flatten a container (possibly nested, e.g. TXR3 CCC LOD sets) to its
+    leaf subfile lists. Returns None if data is not a container tree."""
+    subs = parse_container(data)
+    if subs is None:
+        return None
+    if any(s[:4] in (SubfileMagic.MODEL, SubfileMagic.TEXTURE) for s in subs):
+        return [subs]
+    leaves = []
+    for sub in subs:
+        inner = container_leaves(sub)
+        if inner is None:
+            return None
+        leaves.extend(inner)
+    return leaves if leaves else None
+
+
+def build_container(subfiles, header_pad=ContainerLimit.HEADER_PAD_KB2):
+    """Pack subfiles into a container (16-byte aligned offsets).
+    header_pad=16 matches KB2; TXR3 uses header_pad=32. The final subfile
+    is not padded: offsets only need to align the starts of following
+    subfiles, and retail trailing subfiles keep their exact length."""
     count = len(subfiles)
-    header_size = (4 + 4 * count + 15) & ~15
-    header_size += 16  # observed KB2 header sizes are one block larger
+    header_bytes = (ContainerLimit.COUNT_BYTES
+                    + ContainerLimit.OFFSET_BYTES * count)
+    header_size = ((header_bytes + ContainerLimit.ALIGN_MASK)
+                   & ~ContainerLimit.ALIGN_MASK) + header_pad
     offsets = []
     pos = header_size
-    for sub in subfiles:
+    for i, sub in enumerate(subfiles):
         offsets.append(pos)
-        pos += (len(sub) + 15) & ~15
+        if i + 1 < count:
+            pos += ((len(sub) + ContainerLimit.ALIGN_MASK)
+                    & ~ContainerLimit.ALIGN_MASK)
+        else:
+            pos += len(sub)
     out = bytearray()
     out += struct.pack("<I", count)
     for off in offsets:
         out += struct.pack("<I", off)
     out += b"\x00" * (header_size - len(out))
-    for sub in subfiles:
+    for i, sub in enumerate(subfiles):
         out += sub
-        out += b"\x00" * ((16 - len(sub) % 16) % 16)
+        if i + 1 < count:
+            out += b"\x00" * ((ContainerLimit.ALIGNMENT - len(sub)
+                                % ContainerLimit.ALIGNMENT)
+                               % ContainerLimit.ALIGNMENT)
     return bytes(out)

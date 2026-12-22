@@ -3,6 +3,7 @@
 Run: python3 tests/test_kb2.py   (from the repository root or addon dir)
 Blender itself is not needed; mathutils is stubbed.
 """
+import contextlib
 import io
 import math
 import os
@@ -45,6 +46,18 @@ def test_container():
     assert out is not None and len(out) == 3
     assert out[0][:4] == b"0IVX" and out[1][:4] == b"TIM2"
     assert container.parse_container(b"not a container at all") is None
+
+    # Nested containers (TXR3 CCC LOD sets) flatten to their leaf subfiles.
+    inner = container.build_container([b"0IVX" + b"\x00" * 100,
+                                       b"TIM2" + b"\x01" * 50], header_pad=32)
+    outer = container.build_container([inner, inner], header_pad=32)
+    leaves = container.container_leaves(outer)
+    assert leaves is not None and len(leaves) == 2
+    assert leaves[0][0][:4] == b"0IVX" and leaves[1][1][:4] == b"TIM2"
+    # TXR3 header padding (0x20 extra) and exact trailing subfile length.
+    assert struct.unpack_from("<I", outer, 4)[0] == 48
+    packed_exact = container.build_container([b"0IVX" + b"\x00" * 10, b"X" * 3])
+    assert container.parse_container(packed_exact)[-1] == b"X" * 3
     print("container ok")
 
 
@@ -208,6 +221,15 @@ def test_export_dma_and_header_fidelity():
     # encode_sfc directly to keep the check simple and independent of padding.
     raw_sfc = export_xvi.encode_sfc(sfc)
     assert raw_sfc[-16:] == struct.pack("<I", 0x60000000) + b"\x00" * 12
+
+    # Raw normal shorts (6th corner element) are written verbatim.
+    raw_corners = [
+        ((0.0, 0.0, 0.0), None, (0.0, 0.0, 1.0), None, None, (1234, -567, 32767)),
+        ((1.0, 0.0, 0.0), None, (0.0, 0.0, 1.0), None, None, (1234, -567, 32767)),
+        ((0.0, 1.0, 0.0), None, (0.0, 0.0, 1.0), None, None, (1234, -567, 32767)),
+    ]
+    raw_chunk = export_xvi._encode_chunk(raw_corners)
+    assert struct.pack("<3h", 1234, -567, 32767) in raw_chunk
     print("export DMA/header fidelity ok")
 
 
@@ -260,6 +282,26 @@ def test_txr3_export_format():
     q += 24
     u, = struct.unpack_from("<I", stream, q); q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6E, 3, 0xC007), hex(u)
+
+    # TXR3 ACT words 10/11 = 1/count, and OBJ 0x20/0x40 flags preserved.
+    objs = [{
+        "id": 7, "parent": -1, "flags_extra": 0x60,
+        "translation": (0.0, 0.0, 0.0),
+        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
+        "sfcs": [sfc],
+    }]
+    model = export_xvi.build_xvi(objs, layout="txr3")
+    unk_words = struct.unpack_from("<I", model, 44)[0] // 4
+    act = struct.unpack_from("<12I", model, 48 + unk_words * 4)
+    assert act[10] == 1 and act[11] == 1, act
+    obj_off = 48 + unk_words * 4 + 48
+    assert struct.unpack_from("<I", model, obj_off)[0] == 0x70
+    # TXR3 wrapped containers use the 0x20-extra header padding and keep
+    # exotic subfiles unpadded at EOF.
+    wrapped = export_xvi._wrap_with_template(
+        model, [], "M,X001122", "txr3")
+    assert struct.unpack_from("<I", wrapped, 4)[0] == 48
+    assert wrapped.endswith(bytes.fromhex("001122"))
     print("txr3 export format ok")
 
 
@@ -295,6 +337,17 @@ def test_tim2_encode():
     assert hdr["psm"] == tim2.PSM_T8 and hdr["depth"] == 5 and hdr["clut_colors"] == 256
     assert hdr["total_size"] == len(seg) and hdr["header_size"] == 128
     assert hdr["clut_type"] == 3 and hdr["mipmap_count"] == 1
+    # Retail TIM2 subfiles end with a 16-byte zero block.
+    assert data[-16:] == b"\x00" * 16
+    # T4 CLUT reserves 128 bytes (64 colour bytes + 64 zero padding), and
+    # the picture header keeps TEX1/GS words verbatim.
+    seg4 = tim2.encode_picture(
+        4, 4, bytes([255, 0, 0, 255, 0, 255, 0, 255] * 8), tim2.PSM_T4,
+        tex1=0x1234, gs40=4, gs44=9)
+    h4 = tim2.picture_headers(tim2.encode_tim2([seg4]))[0]
+    assert h4["clut_size"] == 128 and h4["clut_colors"] == 16, h4
+    assert h4["image_size"] == 128 and h4["total_size"] % 16 == 0, h4
+    assert (h4["tex1"], h4["gs40"], h4["gs44"]) == (0x1234, 4, 9), h4
     # CT32 direct colour
     rgba32 = bytes([1, 2, 3, 255, 4, 5, 6, 7])
     data32 = tim2.encode_tim2([tim2.encode_picture(2, 1, rgba32, tim2.PSM_CT32)])
@@ -572,12 +625,78 @@ def test_rbc1_export_roundtrip():
     assert len(x.faces[0][0]) == 1, x.faces[0][0]
     assert len(x.sfcInfo[0][0]["headerWords"]) == 40  # 160B KB2-style header
     assert x.sfcInfo[0][0]["texGroup"] == 1 and x.sfcInfo[0][0]["texIndex"] == 12
-    # Y LSB cleared on export (separate strips need no ADC joins)
-    for p in x.positions[0][0]:
-        assert struct.unpack("<I", struct.pack("<f", p[1]))[0] & 1 == 0, p
+    # RBC1 packs strips with ADC joins in Y LSB: the first two vertices of
+    # the strip carry the marker bit, later vertices have it cleared.
+    ybits = [struct.unpack("<I", struct.pack("<f", p[1]))[0] & 1
+             for p in x.positions[0][0]]
+    assert ybits == [1, 1, 0], ybits
+    assert x.sfcInfo[0][0]["chunkStripLengths"] == [[3]]
+    assert x.sfcInfo[0][0]["chunkFaceFlags"] == [0]
     assert any(len(uv) == 2 for uv in x.texCoords[0][0])  # 0x65 UV packet
     assert any(any(v for v in n) for n in x.normals[0][0])  # 0x6A normals
     print("rbc1 export roundtrip ok")
+
+
+def test_rbc1_sample_car():
+    # Racing Battle C1 GP (SLPM_658.97) sample car LOD/part set.
+    # KB2 versions/160-byte headers/TIM2 layout, but packed chunks with
+    # 0x65 UV, 0x6A s8 normals, 0x62 all-FF (or 0x6E colours) and ADC
+    # strip joins in Y LSB; ACT words 10/11 = 1/objCount; three 112-byte
+    # exotic tables + a 32-byte zero slot; last TIM2 has no 16-byte tail.
+    container, export_xvi, tim2, XVI, BinaryReader = load_addon()
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sample_dir = os.path.join(root, "txr-models-sample", "rbc1gp")
+    if not os.path.isdir(sample_dir):
+        print("rbc1 car sample skipped")
+        return
+    expected = {
+        "00001014.dat": (116, 153, 21445, 42, 1074, 3),
+        "00001015.dat": (117, 155, 12621, 42, 876, 3),
+        "00001016.dat": (69, 131, 6422, 42, 534, 3),
+        "00001017.dat": (47, 84, 2547, 32, 212, 3),
+    }
+    for fn, (objs, sfcs, tris, images, nchunks, act_flags) in expected.items():
+        raw = open(os.path.join(sample_dir, fn), "rb").read()
+        subs = container.parse_container(raw)
+        assert subs and subs[0][:4] == b"0IVX", fn
+        tags = ["M" if s[:4] == b"0IVX" else
+                "T" if s[:4] == b"TIM2" else
+                "X%d" % len(s) for s in subs]
+        if fn == "00001017.dat":
+            assert tags == ["M", "X112", "X112", "X112", "T", "X32", "T", "X16"], tags
+        else:
+            assert tags == ["M", "X112", "X112", "X112", "T", "X32", "T", "T"], tags
+        with contextlib.redirect_stdout(io.StringIO()):
+            x = XVI(BinaryReader(io.BytesIO(subs[0])), True)
+        assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2", fn
+        assert len(x.positions) == objs and len(x.objInfo) == objs, fn
+        assert sum(len(m) for m in x.positions) == sfcs, fn
+        assert sum(len(f) for m in x.faces for f in m) == tris, fn
+        assert all(len(sf["headerWords"]) == 40 for m in x.sfcInfo for sf in m), fn
+        act = x.actors[0]["words"]
+        assert act[0] == act_flags and act[4] == objs, (fn, act)
+        assert act[10] == 1 and act[11] == objs, (fn, act)
+        total_chunks = 0
+        for oi, mm in enumerate(x.sfcInfo):
+            for si, sf in enumerate(mm):
+                hw = sf["headerWords"]
+                total_chunks += hw[29]
+                strips = sf.get("chunkStripLengths") or []
+                assert len(strips) == hw[29], (fn, oi, si)
+                assert len(sf.get("chunkFaceFlags") or []) == hw[29], (fn, oi, si)
+                assert sum(sum(ch) for ch in strips) == hw[28], (fn, oi, si)
+        assert total_chunks == nchunks, (fn, total_chunks, nchunks)
+        # TIM2 pictures are all decodable; entries 1014..1016 end directly
+        # on a TIM2 subfile with no 16-byte trailing zero block.
+        tim2_subs = [s for s in subs if s[:4] == b"TIM2"]
+        pics = sum(len(tim2.decode_tim2_pictures(s)) for s in tim2_subs)
+        assert pics == images, (fn, pics, images)
+        for s in subs:
+            if s[:4] == b"TIM2":
+                hs = tim2.picture_headers_any(s)
+                end = hs[-1]["offset"] + hs[-1]["total_size"]
+                assert len(s) in (end, end + 16), (fn, len(s), end)
+    print("rbc1 sample car ok")
 
 
 def test_kb1_car():
@@ -610,6 +729,154 @@ def test_kb1_car():
     assert container.texture_group_mode(subs, 2) == "ordinal"
     assert container.texture_group_mode([subs[0], b"\x00" * 64], 1) == "bare"
     print("kb1 car ok")
+
+
+def test_kb1_sample_car():
+    # Kaido Battle 1 / TXR Drift (SLUS_212.36) sample car LOD/part set.
+    # KB1 keeps KB2 versions/160-byte SFC headers and TIM2 containers, but
+    # chunks use the 4-vector 0x6C bbox / 0x0404 STCYCL / 0x8004.. slots
+    # (like TXR3), texture groups are TIM2 ordinal+1, and ACT words 10/11
+    # carry 0xCCCCCCCC (some parts have ACT flags=1). Several dats carry
+    # zero placeholder subfiles and the last TIM2 has sector-pad zeros.
+    container, export_xvi, tim2, XVI, BinaryReader = load_addon()
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sample_dir = os.path.join(root, "txr-models-sample", "txrd1-kb1")
+    if not os.path.isdir(sample_dir):
+        print("kb1 car sample skipped")
+        return
+    expected = {
+        "00004494.dat": (62, 55, 7059, 4, 3, [1, 2, 3]),
+        "00004495.dat": (63, 57, 5140, 4, 3, [1, 2, 3]),
+        "00004496.dat": (3, 17, 2885, 2, 1, [1]),
+        "00004497.dat": (3, 14, 2798, 1, 1, [1]),
+        "00004498.dat": (2, 3, 128, 1, 1, [1]),
+    }
+    for fn, (objs, sfcs, tris, images, act_flags, groups) in expected.items():
+        raw = open(os.path.join(sample_dir, fn), "rb").read()
+        subs = container.parse_container(raw)
+        assert subs and subs[0][:4] == b"0IVX", fn
+        assert len(raw) % 2048 == 0, fn
+        if fn in ("00004496.dat", "00004497.dat", "00004498.dat"):
+            assert [s[:4] for s in subs] == [
+                b"0IVX", b"\x00\x00\x00\x00", b"TIM2", b"\x00\x00\x00\x00"], fn
+            assert len(subs[1]) == 32 and not any(subs[3]), fn
+        else:
+            assert [s[:4] for s in subs] == [b"0IVX", b"TIM2", b"TIM2", b"TIM2"], fn
+        with contextlib.redirect_stdout(io.StringIO()):
+            x = XVI(BinaryReader(io.BytesIO(subs[0])), False)
+        assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2", fn
+        assert len(x.positions) == objs and len(x.objInfo) == objs, fn
+        assert sum(len(m) for m in x.positions) == sfcs, fn
+        assert sum(len(f) for m in x.faces for f in m) == tris, fn
+        assert all(len(sf["headerWords"]) == 40 for m in x.sfcInfo for sf in m), fn
+        used_groups = sorted(set(sf["texGroup"] for m in x.sfcInfo for sf in m
+                                 if sf["textured"] and sf["texGroup"]))
+        assert used_groups == groups, (fn, used_groups)
+        assert container.texture_group_mode(subs, max(groups)) == "subfile", fn
+        act = x.actors[0]["words"]
+        assert act[0] == act_flags and act[4] == objs, (fn, act)
+        assert act[6] == 2 and act[10] == 0xCCCCCCCC and act[11] == 0xCCCCCCCC, (fn, act)
+        pics = sum(len(tim2.decode_tim2_pictures(s)) for s in subs if s[:4] == b"TIM2")
+        assert pics == images, (fn, pics, images)
+        # Every source KB1 chunk starts with STCYCL 0x0404 and a 4-vector
+        # 0x6C bbox packet, and uses immediate 0x8004 for positions.
+        unk_count, mesh_count = struct.unpack_from("<II", subs[0], 32)
+        unk_size = struct.unpack_from("<I", subs[0], 44)[0]
+        p = 48 + unk_size + unk_count * 48
+        checked = 0
+        for _ in range(mesh_count):
+            flags, _, _, w3 = struct.unpack_from("<4I", subs[0], p)
+            if not (w3 & 0xFFFF):
+                p += 0x50
+                continue
+            sc, = struct.unpack_from("<I", subs[0], p + 0x5C)
+            p += 0x80
+            for _ in range(sc):
+                hw = struct.unpack_from("<40I", subs[0], p)
+                nch = hw[29]
+                p += 160
+                for _ in range(nch):
+                    w0, _, _, _ = struct.unpack_from("<4I", subs[0], p)
+                    q = (w0 & 0x7FFF) * (w0 >> 24)
+                    data = subs[0][p:p + 16 + q]
+                    # 4-byte packet words: cmd=byte3, num=byte2, imm=u16
+                    u0, = struct.unpack_from("<I", data, 16)
+                    u1, = struct.unpack_from("<I", data, 20)
+                    assert (u0 >> 24, u0 & 0xFFFF) == (1, 0x0404), (fn, hex(u0))
+                    assert (u1 >> 24, (u1 >> 16) & 0xFF, u1 & 0xFFFF) == (0x6C, 4, 0x8000), (fn, hex(u1))
+                    checked += 1
+                    p += 16 + q
+                p += 16
+        assert checked > 0, fn
+    print("kb1 sample car ok")
+
+
+def test_kb1_export_format():
+    _, export_xvi, _, XVI, BinaryReader = load_addon()
+    corners = [
+        ((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)),
+        ((1.0, 0.0, 0.0), (1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)),
+        ((0.0, 1.0, 0.0), (0.0, 1.0), (0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)),
+    ]
+    template = [0] * 40
+    template[0] = 0x60028
+    template[1] = 0x8000
+    template[4:8] = [0x3F800000] * 4
+    template[28:32] = [3, 1, 6, 0]
+    sfc = {
+        "material": (1.0, 1.0, 1.0, 1.0),
+        "texGroup": 1, "texIndex": 2, "textured": True,
+        "template_full": tuple(template),
+        "strips": [(corners, True)],
+    }
+    data = export_xvi.encode_sfc(sfc, layout="kb1")
+    assert data[-16:] == struct.pack("<I", 0x60000000) + b"\x00" * 12
+    dw, w1, face, vc = struct.unpack_from("<4I", data, 0xA0)
+    assert face == 1 and vc == 3, (face, vc)
+    stream = data[0xA0 + 16:]
+    u, = struct.unpack_from("<I", stream, 0)
+    assert (u >> 24, u & 0xFFFF) == (1, 0x0404), hex(u)
+    u, = struct.unpack_from("<I", stream, 4)
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6C, 4, 0x8000), hex(u)
+    vals = struct.unpack_from("<16I", stream, 8)
+    # flags 0x60028 has bit 0x20 -> X = 0x30164000 | 0x80000.
+    assert vals[0] == 0x8003 and vals[12] == 0x8003, (hex(vals[0]), hex(vals[12]))
+    assert vals[1] == 0x301EC000 and vals[13] == 0x301E4000, (hex(vals[1]), hex(vals[13]))
+    assert struct.unpack("<f", struct.pack("<I", vals[3]))[0] < -1.0
+    q = 8 + 64
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, u & 0xFFFF) == (1, 0x0104), hex(u)
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x68, 3, 0x8004), hex(u)
+    q += 36
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x64, 3, 0x8005), hex(u)
+    q += 24
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6D, 3, 0x8006), hex(u)
+    q += 24
+    u, = struct.unpack_from("<I", stream, q); q += 4
+    assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6E, 3, 0xC007), hex(u)
+
+    # Full ACT record preserved (KB1 0xCCCCCCCC fillers), obj count patched.
+    act_template = [1, 0, 0, 0, 99, 0, 2, 0, 0, 0, 0xCCCCCCCC, 0xCCCCCCCC]
+    objs = [{
+        "id": 7, "parent": -1, "flags_extra": 0x60,
+        "translation": (0.0, 0.0, 0.0),
+        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
+        "sfcs": [sfc],
+    }]
+    model = export_xvi.build_xvi(objs, layout="kb1", meta={"act_words": act_template})
+    unk_words = struct.unpack_from("<I", model, 44)[0] // 4
+    act = struct.unpack_from("<12I", model, 48 + unk_words * 4)
+    assert act[0] == 1 and act[4] == 1, act
+    assert act[10] == 0xCCCCCCCC and act[11] == 0xCCCCCCCC, act
+    # Encoder output decodes with both UV and normal packets.
+    with contextlib.redirect_stdout(io.StringIO()):
+        x = XVI(BinaryReader(io.BytesIO(model)), False)
+    assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2"
+    assert len(x.faces[0][0]) == 1, x.faces[0][0]
+    print("kb1 export format ok")
 
 
 def test_txr3_car():
@@ -647,6 +914,104 @@ def test_txr3_car():
             w = sf["headerWords"]
             assert tim2.clamp_v_transform(w[20], w[21], pics[sf["texIndex"]][1]) is not None, (oi, si)
     print("txr3 car ok")
+
+
+def _kb3_template(flags, tex_index=0):
+    words = [0] * 44
+    words[0] = flags
+    words[17] = (tex_index << 16) | 0x100
+    words[20] = 0x0A
+    words[30] = 0x3C
+    return tuple(words)
+
+
+def test_kb3_sample_car():
+    container, export_xvi, tim2, XVI, BinaryReader = load_addon()
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sample_dir = os.path.join(root, "txr-models-sample", "txrd2-kr2-kb3")
+    if not os.path.isdir(sample_dir):
+        print("kb3 sample dir skipped")
+        return
+    expected = {
+        "00000042.dat": (43, 50, 10963), "00000043.dat": (43, 50, 10699),
+        "00000044.dat": (43, 51, 8187), "00000045.dat": (43, 51, 7996),
+        "00000046.dat": (41, 49, 5065), "00000047.dat": (41, 49, 4865),
+        "00000048.dat": (7, 15, 1638), "00000049.dat": (7, 14, 1468),
+        "00000050.dat": (1, 2, 141), "00000051.dat": (1, 2, 141),
+        "00000052.dat": (22, 9, 371),
+    }
+    for fn, (objs, sfcs, tris) in expected.items():
+        raw = open(os.path.join(sample_dir, fn), "rb").read()
+        subs = container.parse_container(raw)
+        assert subs and subs[0][:4] == b"0IVX", fn
+        with contextlib.redirect_stdout(io.StringIO()):
+            x = XVI(BinaryReader(io.BytesIO(subs[0])), True)
+        assert x.xvi_header.xmdl_version == "00.1", fn
+        assert x.xvi_header.norm_version == "00.1", fn
+        assert len(x.positions) == objs, (fn, len(x.positions))
+        assert sum(len(m) for m in x.positions) == sfcs, fn
+        assert sum(len(f) for m in x.faces for f in m) == tris, fn
+        assert all(len(sf["headerWords"]) == 52 for m in x.sfcInfo for sf in m), fn
+    # Stub pictures in the bare stream (48-byte header-only slots).
+    subs42 = container.parse_container(open(os.path.join(sample_dir, "00000042.dat"), "rb").read())
+    hdrs = tim2.picture_headers_bare(subs42[1])
+    assert len(hdrs) == 7 and [h["total_size"] <= 48 for h in hdrs] == [False, True, True, False, False, True, False]
+    assert hdrs[6]["header_size"] == 48 and hdrs[6]["clut_size"] == 64
+    assert export_xvi._kb3_flags({"template_full": _kb3_template(0x4d0)}) == 0x4d0
+    print("kb3 sample car ok")
+
+
+def test_kb3_chunk_packing():
+    _, export_xvi, _, XVI, BinaryReader = load_addon()
+
+    def c(pos, uv, nrm, col=None, raw=None, uv2=None):
+        return (pos, uv, nrm, col, 32767, raw, uv2)
+
+    corners = [
+        c((0.0, 0.0, 0.0), (0.1, 0.2), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.01, 0.02)),
+        c((1.0, 0.0, 0.0), (0.3, 0.4), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.03, 0.04)),
+        c((0.0, 1.0, 0.0), (0.5, 0.6), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.05, 0.06)),
+        c((1.0, 1.0, 0.0), (0.7, 0.8), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.07, 0.08)),
+        c((2.0, 0.0, 0.0), (0.2, 0.1), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.09, 0.10)),
+        c((3.0, 0.0, 0.0), (0.4, 0.3), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.11, 0.12)),
+        c((2.0, 1.0, 0.0), (0.6, 0.5), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.13, 0.14)),
+    ]
+    strips = [([corners[0], corners[1], corners[2], corners[3]], False),
+              ([corners[4], corners[5], corners[6]], True)]
+    sfc = {
+        "material": (1.0, 1.0, 1.0, 1.0), "texGroup": 1, "texIndex": 0,
+        "textured": True, "template_full": _kb3_template(0x4d0),
+        "strips": strips,
+    }
+    objs = [{
+        "id": 0, "parent": -1, "translation": (0.0, 0.0, 0.0),
+        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0), "sfcs": [sfc],
+    }]
+    data = export_xvi.build_xvi(objs, layout="kb3")
+    unk_words = struct.unpack_from("<I", data, 44)[0] // 4
+    act = struct.unpack_from("<12I", data, 48 + unk_words * 4)
+    assert act[4] == 1 and act[6] == 1 and act[11] == 0, act
+    with contextlib.redirect_stdout(io.StringIO()):
+        x = XVI(BinaryReader(io.BytesIO(data)), True)
+    assert len(x.positions) == 1 and len(x.positions[0]) == 1
+    assert len(x.faces[0][0]) == 2 + 1, x.faces[0][0]
+    hw = x.sfcInfo[0][0]["headerWords"]
+    assert hw[40] == 7 and hw[41] == 1, (hw[40], hw[41])
+    # UV2 survives via the 4-short 0x6D packet (bit 0x80 in SFC flags).
+    uvs = sorted(tuple(round(v, 3) for v in uv) for uv in x.texCoords2[0][0])
+    assert uvs == [(0.01, 0.02), (0.03, 0.04), (0.05, 0.06), (0.07, 0.08),
+                   (0.09, 0.10), (0.11, 0.12), (0.13, 0.14)], uvs
+
+    # No-normal, no-colour KB3 chunks use the 0x62 FF/FF+FE marker pattern.
+    sfc2 = dict(sfc)
+    sfc2["template_full"] = _kb3_template(0x11)
+    sfc2["textured"] = False
+    sfc2["strips"] = [([c(corners[i][0], None, None) for i in (0, 1, 2)], False)]
+    data2 = export_xvi.build_xvi([dict(objs[0], sfcs=[sfc2])], layout="kb3")
+    with contextlib.redirect_stdout(io.StringIO()):
+        x2 = XVI(BinaryReader(io.BytesIO(data2)), True)
+    assert len(x2.faces[0][0]) == 1, x2.faces[0][0]
+    print("kb3 chunk packing ok")
 
 
 def test_kb3_popup_headlights():
@@ -808,9 +1173,14 @@ if __name__ == "__main__":
     test_tim2_bare_stream()
     test_kb3_car()
     test_kb3_export_roundtrip()
+    test_kb3_sample_car()
+    test_kb3_chunk_packing()
     test_rbc1_car()
     test_rbc1_export_roundtrip()
+    test_rbc1_sample_car()
     test_kb1_car()
+    test_kb1_sample_car()
+    test_kb1_export_format()
     test_txr3_car()
     test_kb3_popup_headlights()
     test_texture_group_mode()

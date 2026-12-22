@@ -2,6 +2,10 @@ import struct
 
 from mathutils import Vector
 
+from .format_enums import (
+    ChunkHeader, SeekOrigin, VifBBoxVectors, VifCommand, VifImmediate,
+    VifMask, VifScale, VifStripByte, XviSeekSkip, XviSize, XviStrip,
+)
 from .utilities.functions import strip_to_triangle
 
 class MDL_Header(object):
@@ -10,23 +14,23 @@ class MDL_Header(object):
 
         self.materials = []
        
-        br.seek(0, 0)
+        br.seek(0, SeekOrigin.START)
         self.meshCount = br.readUInt()
-        br.seek(12,1) # zeros
+        br.seek(XviSeekSkip.OBJ_GEOMETRY_PAD_BEFORE_COUNT, SeekOrigin.CURRENT)  # zeros
         for i in range(self.meshCount):
             self.materials.append(br.readUInt())
-            br.seek(12, 1)
+            br.seek(XviSeekSkip.OBJ_GEOMETRY_PAD_BEFORE_COUNT, SeekOrigin.CURRENT)
 
 class MDL_MeshHeader(object):
     def __init__(self, br):
         super().__init__()
 
-        br.seek(4,1) # ???
+        br.seek(XviSeekSkip.ZERO_U32, SeekOrigin.CURRENT)  # ???
         self.chunkCount = br.readUInt()
-        br.seek(8,1) # ???
+        br.seek(XviSeekSkip.ZERO_TWO_U32, SeekOrigin.CURRENT)  # ???
 
-        br.seek(16, 1) # ???
-        br.seek(16, 1) # ???
+        br.seek(XviSeekSkip.OBJ_GEOMETRY_BBOX, SeekOrigin.CURRENT)  # ???
+        br.seek(XviSeekSkip.OBJ_GEOMETRY_BBOX, SeekOrigin.CURRENT)  # ???
 
 class MDL_chunk(object):
     def __init__(self, br, subMeshFaces, index, xvi_header):
@@ -36,9 +40,11 @@ class MDL_chunk(object):
         reverseFaceDir = False
 
         self.dataLength = br.readUInt()
-        br.seek(8,1) # ???
+        br.seek(XviSeekSkip.ZERO_TWO_U32, SeekOrigin.CURRENT)  # ???
         self.count = br.readUInt()
-        self.dataLength = (self.dataLength & 0x7FFF) * (self.dataLength >> 24) + br.tell()
+        qwc = self.dataLength & ChunkHeader.QWC_MASK
+        self.dataLength = (qwc * (self.dataLength >> ChunkHeader.SIZE_SHIFT)
+                           + br.tell())
 
         self.chunkInfo = []
         self.chunkPositions = []
@@ -69,35 +75,35 @@ class MDL_chunk(object):
             NUM = br.readUByte()
             CMD = br.readUByte()
 
-            if CMD == 1:
-                cl = IMMEDIATE & 0xFF
-                wl = (IMMEDIATE >> 8) & 0xFF
+            if CMD == VifCommand.STCYCL:
+                cl = IMMEDIATE & VifMask.BYTE
+                wl = (IMMEDIATE >> 8) & VifMask.BYTE
                 continue
-            
-            elif CMD == 17:
+
+            elif CMD == VifCommand.END:
                 continue
-            
-            elif CMD & 0x60 == 0x60:
+
+            elif CMD & VifMask.PACKET_FAMILY == VifMask.PACKET_FAMILY:
 
                 # unpack command
-                mask = ((CMD & 0x10) == 0x10)
-                vn = (CMD >> 2) & 3
-                vl = CMD & 3
-                addr = IMMEDIATE & 0x1ff
-                flag = (IMMEDIATE & 0x8000) == 0x8000
-                usn = (IMMEDIATE & 0x4000) == 0x4000
+                mask = (CMD & VifMask.MASK_FLAG) == VifMask.MASK_FLAG
+                vn = (CMD >> 2) & VifMask.VN_MASK
+                vl = CMD & VifMask.VL_MASK
+                addr = IMMEDIATE & VifMask.ADDR_MASK
+                flag = (IMMEDIATE & VifImmediate.COUNT_MARKER) == VifImmediate.COUNT_MARKER
+                usn = (IMMEDIATE & VifMask.USN_FLAG) == VifMask.USN_FLAG
 
                 flags = []
 
-                if CMD == 0x62: # Face Information
+                if CMD == VifCommand.STRIP_FLAGS:  # Face Information
                     for i in range(NUM):
                         flags.append(br.readUByte())
-                        if flags[i] != 0xFF:
+                        if flags[i] != VifStripByte.FF:
                             faceGenerationMethod2 = True
                     
                     # TO FIX
                     skip = ((NUM * 3) + 3) & ~3
-                    br.seek(skip - (NUM * 3), 1)
+                    br.seek(skip - (NUM * 3), SeekOrigin.CURRENT)
 
                     if faceGenerationMethod2 == True:
                         print("Face Generation Method 2")
@@ -110,7 +116,9 @@ class MDL_chunk(object):
                                 resetFlag += "FF"
                             elif resetFlag != "":                    
                                 if i > 2:
-                                    self.chunkFaces.insert(len(self.chunkFaces) - 2, 65535)
+                                    self.chunkFaces.insert(
+                                        len(self.chunkFaces) - 2,
+                                        XviStrip.VERTEX_SEPARATOR)
                                     if (i - 2) % 2 != 0 and reverseFaceDir == False:
                                         self.chunkFacesDir.append(index - 2)
                                     elif (i - 2) % 2 == 0 and reverseFaceDir == True:
@@ -119,23 +127,29 @@ class MDL_chunk(object):
                             self.chunkFaces.append(index)
                             index += 1
           
-                elif CMD == 0x64: # TexCoords
+                elif CMD == VifCommand.UV_F32:  # TexCoords
                     for i in range(NUM):
                         self.chunkTexCoords.append([br.readFloat() * 8, br.readFloat() * 8])
                 
-                elif CMD == 0x65: # TexCoords
+                elif CMD == VifCommand.UV_S16:  # TexCoords
                     for i in range(NUM):
                         u = br.readShort()
                         v = br.readShort()
                         
-                        self.chunkTexCoords.append([u / 4096, v / 4096])
-                        
-                        self.chunkTexCoordsNoScale.append([u / 4096, v / 4096])
-                        self.chunkTexCoordsXScaled.append([u / 2048, v / 4096])
-                        self.chunkTexCoordsYScaled.append([u / 4096, v / 2048])
-                        self.chunkTexCoordsXYScaled.append([u / 2048, v / 2048])
+                        self.chunkTexCoords.append(
+                            [u / VifScale.S16_UV, v / VifScale.S16_UV])
+
+                        self.chunkTexCoordsNoScale.append(
+                            [u / VifScale.S16_UV, v / VifScale.S16_UV])
+                        self.chunkTexCoordsXScaled.append(
+                            [u / (VifScale.S16_UV / 2), v / VifScale.S16_UV])
+                        self.chunkTexCoordsYScaled.append(
+                            [u / VifScale.S16_UV, v / (VifScale.S16_UV / 2)])
+                        self.chunkTexCoordsXYScaled.append(
+                            [u / (VifScale.S16_UV / 2),
+                             v / (VifScale.S16_UV / 2)])
                 
-                elif CMD == 0x68: # Positions
+                elif CMD == VifCommand.POSITION:  # Positions
                     #print("position " + str(hex(br.tell())))
                     resetFlag = ""
 
@@ -144,7 +158,7 @@ class MDL_chunk(object):
                     
                     for i in range(NUM):
 
-                        coordinates = br.readBytes(12)
+                        coordinates = br.readBytes(XviSize.POSITION_BYTES)
                         x = struct.unpack(br.endian + "f", coordinates[0:4])[0]
                         y = struct.unpack(br.endian + "f", coordinates[4:8])[0]
                         z = struct.unpack(br.endian + "f", coordinates[8:12])[0]
@@ -157,21 +171,24 @@ class MDL_chunk(object):
                         self.chunkFaces.append(index)
                         index += 1
 
-                elif CMD == 0x69: # TexCoords ?
+                elif CMD == VifCommand.SKIP_69:  # TexCoords ?
                     for i in range(NUM):
-                        br.seek(6, 1)
+                        br.seek(XviSeekSkip.PACKET_69_COUNT, SeekOrigin.CURRENT)
                 
-                elif CMD == 0x6A: # Normals
+                elif CMD == VifCommand.NORMAL_S8:  # Normals
                     for i in range(NUM):
-                        self.chunkNormals.append(Vector((br.readByte() / 127, br.readByte() / 127, br.readByte() / 127)).normalized())                    
+                        self.chunkNormals.append(
+                            Vector((br.readByte() / VifScale.S8_NORMAL,
+                                    br.readByte() / VifScale.S8_NORMAL,
+                                    br.readByte() / VifScale.S8_NORMAL)).normalized())
                     skip = ((NUM * 3) + 3) & ~3
-                    br.seek(skip - (NUM * 3), 1)
+                    br.seek(skip - (NUM * 3), SeekOrigin.CURRENT)
                 
-                elif CMD == 0x6C: # Bounding Box / Face winding 
+                elif CMD == VifCommand.BBOX:  # Bounding Box / Face winding
                     for i in range(NUM):
                         self.chunkInfo.append([br.readBytes(4), br.readBytes(4), br.readBytes(4), br.readBytes(4)])                    
 
-                    if len(self.chunkInfo) == 2:
+                    if len(self.chunkInfo) == VifBBoxVectors.KB2:
                         windingFlag = struct.unpack(br.endian + "f", self.chunkInfo[0][3])[0]
                         if windingFlag < 0:
                             reverseFaceDir = True
@@ -185,7 +202,7 @@ class MDL_chunk(object):
                         elif windingFlag > 0:
                             reverseFaceDir = False
 
-                elif CMD == 0x6D: # Normals (Pre-Tokyo Xtreme Racer Drift 2) and Texture Coordinates 
+                elif CMD == VifCommand.NORMAL_S16:  # Normals (Pre-Tokyo Xtreme Racer Drift 2) and Texture Coordinates
                     
                     if xvi_header.xmdl_version == "00.2" and xvi_header.norm_version == "00.2" :
                         for i in range(NUM): # Normals (Pre-Tokyo Xtreme Racer Drift 2)
@@ -194,15 +211,22 @@ class MDL_chunk(object):
                     
                     elif xvi_header.xmdl_version == "00.1" and xvi_header.norm_version == "00.1" :
                         for i in range(NUM): # Texture Coordinates
-                            self.chunkTexCoords.append([br.readShort() / 32767, br.readShort() / 32767])
-                            self.chunkTexCoords2.append([br.readShort() / 32767, br.readShort() / 32767])
+                            self.chunkTexCoords.append([
+                                br.readShort() / VifScale.S16_MAX,
+                                br.readShort() / VifScale.S16_MAX])
+                            self.chunkTexCoords2.append([
+                                br.readShort() / VifScale.S16_MAX,
+                                br.readShort() / VifScale.S16_MAX])
                             
-                elif CMD == 0x6E:
+                elif CMD == VifCommand.COLOR:
                     flags = []
 
                     for i in range(NUM):
                         flags.append([br.readUByte(), br.readUByte(), br.readUByte(), br.readUByte()])
-                        self.chunkColors.append(Vector((flags[i][0] / 0xFF, flags[i][1] / 0xFF, flags[i][2] / 0xFF)).normalized())
+                        self.chunkColors.append(
+                            Vector((flags[i][0] / VifScale.BYTE_MAX,
+                                    flags[i][1] / VifScale.BYTE_MAX,
+                                    flags[i][2] / VifScale.BYTE_MAX)).normalized())
                     
                     self.chunkFaces = []
                     
@@ -213,7 +237,9 @@ class MDL_chunk(object):
                             resetFlag += "FF"
                         elif resetFlag != "":                    
                             if i > 2 and resetFlag != "":
-                                self.chunkFaces.insert(len(self.chunkFaces) - 2, 65535)
+                                self.chunkFaces.insert(
+                                    len(self.chunkFaces) - 2,
+                                    XviStrip.VERTEX_SEPARATOR)
                                 if (i - 2) % 2 != 0 and reverseFaceDir == False:
                                     self.chunkFacesDir.append(index - 2)
                                 elif (i - 2) % 2 == 0 and reverseFaceDir == True:
@@ -231,7 +257,7 @@ class MDL_chunk(object):
                 else:
                     print("UNKNOWN : " + str(CMD))
         
-        br.seek(self.dataLength, 0) # test
+        br.seek(self.dataLength, SeekOrigin.START) # test
 
 class MDL(object):
     def __init__(self, br):
@@ -332,7 +358,7 @@ class MDL(object):
                     Mesh_Normals.extend(xvi_chunk.chunkNormals)
 
                 MeshFaces.extend(xvi_chunk.chunkFaces)
-                MeshFaces.append(65535)
+                MeshFaces.append(XviStrip.VERTEX_SEPARATOR)
                 #for faces in MeshFaces:
                     #print(faces)
                     
@@ -340,7 +366,7 @@ class MDL(object):
 
                 index = len(Mesh_Positions)
 
-            br.seek(16, 1)
+            br.seek(XviSize.DMA_RET_BLOCK, SeekOrigin.CURRENT)
             
             self.positions.append(Mesh_Positions)
             

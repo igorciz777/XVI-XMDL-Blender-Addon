@@ -173,11 +173,11 @@ def main():
         bpy.ops.import_scene.xvi_data(filepath=out3, post_kb2_face_generation=True)
         st2 = mesh_stats()
         print("KB3 REIMPORT meshes=%d verts=%d polys=%d images=%d" % st2[:4])
-        # Exported bare stream fills the 3 stub-picture slots with dummies,
-        # so re-import yields 7 images (original dat yields 4 real ones).
-        assert st2[0] == 50 and st2[3] == 7
+        # Stub-picture slots round-trip verbatim (header-only), so the
+        # re-import yields the same 4 real images as the source dat.
+        assert st2[0] == 50 and st2[3] == st[3], (st2[:4], st[:4])
         assert abs(st2[2] - st[2]) <= 20, (st2[2], st[2])
-        # KB3 export must write real UVs (0x6D s16 pairs), not garbage:
+        # KB3 export must write real UVs (0x65/0x6D s16 pairs), not garbage:
         # with wrong packet codes the reimported UVs are denormals or huge.
         # (mesh_1_0: the exporter renumbers OBJ0's meshes under mesh_1.)
         uv0 = bpy.data.objects["mesh_1_0"].data.uv_layers.active.data

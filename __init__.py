@@ -133,8 +133,8 @@ class ExportXVI(Operator, ExportHelper):
         description="File layout to export",
         items=(
             ("KB2", "Kaido Battle 2", "0IVX00.1/LDMX00.2/MRON00.2 with TIM2 textures"),
-            ("KB1", "Kaido Battle 1 / TXR Drift", "KB2 packets/headers; texture groups are subfile-indexed (group = TIM2 ordinal+1)"),
-            ("RBC1", "Racing Battle C1 GP", "KB2 headers/TIM2 container with post-KB2 packets (0x65 UVs, 0x6A normals)"),
+            ("KB1", "Kaido Battle 1 / TXR Drift", "KB2 headers/versions; KB1 4-vector bbox & 0x0404 chunks; texture groups are TIM2 ordinal+1"),
+            ("RBC1", "Racing Battle C1 GP", "KB2 headers/TIM2 container with packed post-KB2 chunks (0x65 UVs, 0x6A normals, ADC Y joins)"),
             ("TXR3", "Tokyo Xtreme Racer 3", "KB2 packets (TXR3 slot immediates), one TIM2 with global picture indices; per-SFC CLAMP UV windows preserved"),
             ("KB3", "Kaido Battle 3 / Drift 2", "All-00.1 layout with bare picture-stream textures"),
         ),

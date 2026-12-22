@@ -1,3 +1,6 @@
+from ..format_enums import XviStrip
+
+
 def strip_to_triangle(triangleStripList, faceDir=[]):
     faces = []
     cte = 0
@@ -7,7 +10,7 @@ def strip_to_triangle(triangleStripList, faceDir=[]):
         faceWinding = False
     
     for i in range(2, len(triangleStripList)):
-        if triangleStripList[i] == 0xFFFF or triangleStripList[i - 1] == 0xFFFF or triangleStripList[i - 2] == 0xFFFF:
+        if triangleStripList[i] == XviStrip.VERTEX_SEPARATOR or triangleStripList[i - 1] == XviStrip.VERTEX_SEPARATOR or triangleStripList[i - 2] == XviStrip.VERTEX_SEPARATOR:
             if i % 2 == 0:
                 cte = -1
             else:

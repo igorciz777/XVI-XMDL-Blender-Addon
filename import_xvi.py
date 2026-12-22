@@ -7,7 +7,12 @@ import bpy
 import bmesh
 from mathutils import Euler, Matrix, Vector
 
-from .container import parse_container, resolve_track_banks, track_texture_refs
+from .container import (container_leaves, parse_container,
+                        resolve_track_banks, track_texture_refs)
+from .format_enums import (
+    ActDefault, HeaderWord, ObjFlags, SfcFlags, SubfileMagic,
+    TemplateStorage, Tim2Color, TrackScan, VifMask, VifScale,
+)
 from .mdl import MDL
 from .tim2 import clamp_u_transform, clamp_v_transform, decode_pictures, gs_uv_transform, is_picture_stream, picture_headers_any
 from .utilities.binary_reader import BinaryReader
@@ -44,15 +49,17 @@ def make_image(decoded, name):
     if not image:
         image = bpy.data.images.new(name, width, height, alpha=True)
     # Blender image row 0 is the bottom row; TIM2 row 0 is the top row.
-    row = width * 4
+    row = width * Tim2Color.RGBA_BYTES
     flipped = b"".join(rgba[y * row:(y + 1) * row] for y in range(height - 1, -1, -1))
     import array
-    image.pixels.foreach_set(array.array("f", (b / 255.0 for b in flipped)))
+    image.pixels.foreach_set(
+        array.array("f", (b / VifScale.BYTE_MAX for b in flipped)))
     image.update()
     # Remember whether any pixel is actually transparent, so material
     # creation can link texture alpha only when it matters.
     _alpha_vals = set(rgba[3::4])
-    image["xmdl_has_alpha"] = bool(_alpha_vals) and min(_alpha_vals) < 255
+    image["xmdl_has_alpha"] = (bool(_alpha_vals)
+                               and min(_alpha_vals) < Tim2Color.ALPHA_MAX)
     return image
 
 
@@ -86,8 +93,14 @@ def _stash_tim2_props(images, data_bytes):
         # (32-bit) and overflow on real TEX0 values (~1e13). Export parses
         # the string back (and still accepts legacy int values).
         img["xmdl_tex0"] = "%016x" % hdr["tex0"]
+        img["xmdl_tex1"] = "%016x" % hdr["tex1"]
+        img["xmdl_gs40"] = "%08x" % hdr["gs40"]
+        img["xmdl_gs44"] = "%08x" % hdr["gs44"]
         img["xmdl_pic_w"] = hdr["width"]
         img["xmdl_pic_h"] = hdr["height"]
+        img["xmdl_img_size"] = int(hdr["image_size"])
+        img["xmdl_clut_size"] = int(hdr["clut_size"])
+        img["xmdl_header_size"] = int(hdr["header_size"])
 
 
 def _obj_game_matrix(info):
@@ -124,6 +137,18 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
             # User OBJ id (word at +0x4) is looked up by the game (getUserOBJ);
             # stash it so export keeps each car part's lookup id.
             empty["xmdl_obj_id"] = int(info.get("id", 0))
+            # 0x20/0x40 are derived from SFC flags at load, but retail files
+            # store them too; keep them for byte-faithful TXR3 exports.
+            empty["xmdl_obj_flags"] = int(info.get("flags", 0)) & ObjFlags.EXTRA_MASK
+            # Raw OBJ transform floats: Blender's decompose/Euler round-trip
+            # perturbs the last bits; restore them verbatim when the node
+            # has not been moved/rotated/rescaled in Blender.
+            _tv = list(info.get("translation", (0.0, 0.0, 0.0, 1.0))[:3]) \
+                + list(info.get("rotationRaw", info.get("rotation", (0.0, 0.0, 0.0)))) \
+                + list(info.get("scale", (1.0, 1.0, 1.0)))
+            empty["xmdl_obj_transform"] = ",".join(
+                "%08x" % struct.unpack("<I", struct.pack("<f", float(v)))[0]
+                for v in _tv)
             local = conv @ _obj_game_matrix(info) @ conv.inverted()
             loc, quat, scl = local.decompose()
             empty.location = loc
@@ -151,6 +176,7 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
         meshTexCoords = data.texCoords[mesh_xvi]
         meshTexCoords2 = data.texCoords2[mesh_xvi]
         meshNormals = data.normals[mesh_xvi]
+        meshNormalsRaw = data.normalsRaw[mesh_xvi] if getattr(data, "normalsRaw", None) else []
         meshNormalsW = data.normalsW[mesh_xvi] if getattr(data, "normalsW", None) else []
         meshColors = data.colors[mesh_xvi] if getattr(data, "colors", None) else []
         meshFaces = data.faces[mesh_xvi]
@@ -171,6 +197,7 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
             subMeshTexCoords = meshTexCoords[submesh]
             subMeshTexCoords2 = meshTexCoords2[submesh]
             subMeshNormals = meshNormals[submesh]
+            subMeshNormalsRaw = meshNormalsRaw[submesh] if submesh < len(meshNormalsRaw) else []
             subMeshNormalsW = meshNormalsW[submesh] if submesh < len(meshNormalsW) else []
             subMeshColors = meshColors[submesh] if submesh < len(meshColors) else []
             subMeshFaces = meshFaces[submesh]
@@ -232,11 +259,19 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                             _words[20], _words[21], _img.size[0])
                         if uv_clampu is not None:
                             uv_sx, uv_ox = uv_clampu
+            uv_layer1 = bm.loops.layers.uv.verify()
+            uv_layer2 = None
+            if len(subMeshTexCoords2) >= len(subMeshPositions) \
+                    and any(abs(c[0]) > 1e-9 or abs(c[1]) > 1e-9
+                            for c in subMeshTexCoords2):
+                uv_layer2 = bm.loops.layers.uv.new("UVMap2")
             for f in bm.faces:
-                uv_layer1 = bm.loops.layers.uv.verify()
                 for l in f.loops:
                     l[uv_layer1].uv = [(subMeshTexCoords[l.vert.index][0] - uv_ox) * uv_sx,
                                        1 - (subMeshTexCoords[l.vert.index][1] - uv_oy) * uv_sy]
+                    if uv_layer2 is not None:
+                        l[uv_layer2].uv = [subMeshTexCoords2[l.vert.index][0],
+                                           1 - subMeshTexCoords2[l.vert.index][1]]
 
             bm.to_mesh(mesh)
             bm.free()
@@ -250,13 +285,28 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                     and hasattr(mesh, "color_attributes"):
                 layer = mesh.color_attributes.new(name="Col", type='BYTE_COLOR', domain='POINT')
                 for vi, col in enumerate(subMeshColors):
-                    layer.data[vi].color = col
+                    entry = layer.data[vi]
+                    # Store raw file bytes via sRGB (Blender's .color
+                    # property round-trips through linear and perturbs them).
+                    if hasattr(entry, "color_srgb"):
+                        entry.color_srgb = col
+                    else:
+                        entry.color = col
+
+            # Raw 0x6D normal shorts; Blender normalizes custom normals, so
+            # keep the exact source ints to round-trip untouched geometry.
+            if len(subMeshNormalsRaw) == len(subMeshPositions) \
+                    and any(any(v for v in raw) for raw in subMeshNormalsRaw) \
+                    and hasattr(mesh, "attributes"):
+                attr = mesh.attributes.new(name="xmdl_nraw", type='FLOAT_VECTOR', domain='POINT')
+                for vi, raw in enumerate(subMeshNormalsRaw):
+                    attr.data[vi].vector = (float(raw[0]), float(raw[1]), float(raw[2]))
 
             # 4th short of each 0x6D normal (per-vertex scalar, 32767 in most
             # files; e.g. 4096/2048 in some). Preserve when it is not the
             # default so export writes the original value back.
             if len(subMeshNormalsW) == len(subMeshPositions) \
-                    and any(w != 32767 for w in subMeshNormalsW) \
+                    and any(w != VifScale.S16_MAX for w in subMeshNormalsW) \
                     and hasattr(mesh, "attributes"):
                 attr = mesh.attributes.new(name="xmdl_nw", type='INT', domain='POINT')
                 for vi, w in enumerate(subMeshNormalsW):
@@ -291,7 +341,8 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                         material["xmdl_uv_sx"] = uv_sx
                         material["xmdl_uv_ox"] = uv_ox
                     image = textures.get((subMeshSfc["texGroup"], subMeshSfc["texIndex"])) \
-                        if subMeshSfc.get("textured", bool(subMeshSfc["flags"] & 0x20)) else None
+                        if subMeshSfc.get("textured",
+                                          bool(subMeshSfc["flags"] & SfcFlags.TEXTURED)) else None
                     if image and bsdf:
                         tex_node = material.node_tree.nodes.new('ShaderNodeTexImage')
                         tex_node.image = image
@@ -329,20 +380,33 @@ def build_xvi(data, filename, textures=None, name_prefix=""):
                     template = (
                         words[0], words[1], words[15], words[16], words[18],
                         words[20], words[21], words[22], words[26])
-                    if all(w <= 0x7FFFFFFF for w in template):
+                    if all(w <= VifMask.S32_MAX for w in template):
                         material.xmdl_sfc_template = template
-                    if len(words) >= 40:
-                        full = list(words[:44])
-                        if len(full) < 44:
-                            full += [0] * (44 - len(full))
+                    if len(words) >= HeaderWord.SFC_WORD_COUNT:
+                        full = list(words[:TemplateStorage.FULL_WORDS])
+                        if len(full) < TemplateStorage.FULL_WORDS:
+                            full += [0] * (TemplateStorage.FULL_WORDS
+                                           - len(full))
                         # IntVectorProperty elements are signed 32-bit; store
                         # high-bit words (negative floats, word31 etc) as
                         # two's-complement signed values.
                         signed = tuple(
-                            w - 0x100000000 if w >= 0x80000000 else w
+                            w - VifMask.U32_MOD
+                            if w >= VifMask.S32_SIGN else w
                             for w in full)
-                        material.xmdl_sfc_words = signed[:32]
-                        material.xmdl_sfc_words_b = signed[32:]
+                        material.xmdl_sfc_words = signed[:TemplateStorage.FIRST_WORDS]
+                        material.xmdl_sfc_words_b = signed[TemplateStorage.FIRST_WORDS:]
+                # Retail RBC1 chunks pack several strips with ADC Y markers;
+                # keep the source chunk grouping/winding so untouched SFCs
+                # re-export with identical chunk counts and sizes.
+                chunk_strips = subMeshSfc.get("chunkStripLengths") or []
+                if chunk_strips and all(chunk_strips):
+                    material["xmdl_chunk_strips"] = ";".join(
+                        ",".join(str(int(v)) for v in ch) for ch in chunk_strips)
+                    faces = subMeshSfc.get("chunkFaceFlags") or []
+                    if len(faces) == len(chunk_strips):
+                        material["xmdl_chunk_faces"] = ",".join(
+                            str(int(v) & 1) for v in faces)
 
             mesh.materials.append(material)
 
@@ -479,49 +543,76 @@ def build_mdl(data, filename):
         mesh.materials.append(material)
 
 
-def import_container(raw, filename, game_face_generation, lod="BOTH"):
-    """KB2/KB1/RBC1/KB3 .dat container: import every 0IVX model subfile,
-    decode TIM2 subfiles to images (one per picture), and link them to
-    materials by SFC texture group/index. Group registration differs by
-    game (see container.texture_group_mode): KB2/RBC1 use the TIM2
-    ordinal (0-based, plus a cumulative (0, global index) fallback for
-    course-style containers); KB1 uses ordinal+1 with group 0 left
-    unregistered (colour only); KB3 bare picture streams are group 1."""
+def _import_leaf_container(subs, name_token, filename, game_face_generation,
+                           lod="BOTH", nested_slot=None, nested_count=None):
+    """Import one flat container (model + textures + exotic subfiles)."""
     import io
     from .container import texture_group_mode
-    subs = parse_container(raw) or []
     # Parse models first so the texture-group mode can be detected from
     # the SFC group range before registering any images.
     models = []
     max_group = 0
+    refs_by_group = {}
     for si, sub in enumerate(subs):
-        if sub[:4] == b"0IVX":
+        if sub[:4] == SubfileMagic.MODEL:
             xvi = XVI(BinaryReader(io.BytesIO(sub)), game_face_generation)
             models.append((si, xvi))
             for mm in xvi.sfcInfo:
                 for sf in mm:
                     if sf["textured"]:
                         max_group = max(max_group, sf["texGroup"])
-    has_bare = any(s[:4] != b"TIM2" and is_picture_stream(s) for s in subs)
+                        g = sf["texGroup"]
+                        st = refs_by_group.setdefault(g, [0, -1])
+                        st[0] += 1
+                        st[1] = max(st[1], sf["texIndex"])
+    kb3 = bool(models) and all(
+        xvi.xvi_header.xmdl_version == "00.1"
+        and xvi.xvi_header.norm_version == "00.1"
+        for _, xvi in models)
+    has_bare = any(s[:4] != SubfileMagic.TEXTURE
+                   and is_picture_stream(s) for s in subs)
     mode = "bare" if has_bare else texture_group_mode(subs, max_group)
+    # KB3 registers a dat's bare picture stream under the texture group
+    # its own SFCs reference (1..4 across a car's LOD dats). Group 0 is
+    # shared/boot textures outside the container. Pick the non-zero group
+    # whose max index fits this stream's picture count.
+    bare_pic_counts = [len(picture_headers_any(s)) for s in subs
+                       if s[:4] != SubfileMagic.TEXTURE
+                       and is_picture_stream(s)]
+    bare_group = 1
+    valid = [(cnt, g) for g, (cnt, mx) in refs_by_group.items()
+             if g != 0 and bare_pic_counts and mx < max(bare_pic_counts)]
+    if valid:
+        bare_group = max(valid)[1]
     textures = {}
+    leaf_images = []
+    stub_map = {}
     tim2_ordinal = 0
     cumulative = 0
     for si, sub in enumerate(subs):
-        if sub[:4] == b"TIM2" or is_picture_stream(sub):
-            tim2_images = make_tim2_images(sub, "%s_sub%d" % (filename, si))
+        if sub[:4] == SubfileMagic.TEXTURE or is_picture_stream(sub):
+            tim2_images = make_tim2_images(sub, "%s_sub%d" % (name_token, si))
             _stash_tim2_props(tim2_images, sub)
-            # KB3 bare picture streams are texture group 1 (the car's own
-            # pictures); group 0 references shared/boot textures that are
-            # not in the container, so no (0, ...) fallback is registered
-            # for them (their parts keep material colour only).
-            bare = sub[:4] != b"TIM2"
-            if mode == "subfile":
+            bare = sub[:4] != SubfileMagic.TEXTURE
+            if bare and kb3:
+                group = bare_group
+                headers = picture_headers_any(sub)
+                for pi, (image, hdr) in enumerate(zip(tim2_images, headers)):
+                    if image is None or hdr["image_size"] == 0 \
+                            or hdr["total_size"] <= 48:
+                        off = hdr["offset"]
+                        total = hdr["total_size"]
+                        if total > 0 and off + total <= len(sub):
+                            stub_map[pi] = sub[off:off + total]
+            elif mode == "subfile":
                 group = tim2_ordinal + 1
             else:
                 group = 1 if bare else tim2_ordinal
             for pi, image in enumerate(tim2_images):
                 if image:
+                    image["xmdl_tex_group"] = group
+                    image["xmdl_tex_index"] = pi
+                    leaf_images.append(image)
                     textures[(group, pi)] = image
                     if not bare and mode == "ordinal":
                         textures.setdefault((0, cumulative), image)
@@ -532,20 +623,92 @@ def import_container(raw, filename, game_face_generation, lod="BOTH"):
     # subfiles (Racing Battle's 112-byte tables, zero pads) round-trip
     # verbatim at their original slots.
     template = ",".join(
-        "M" if sub[:4] == b"0IVX"
-        else "T" if (sub[:4] == b"TIM2" or is_picture_stream(sub))
+        "M" if sub[:4] == SubfileMagic.MODEL
+        else "T" if (sub[:4] == SubfileMagic.TEXTURE or is_picture_stream(sub))
         else "X" + sub.hex() for sub in subs)
+    # Retail KB1 dats are sector-aligned; the extractor keeps the trailing
+    # zero pad inside the last TIM2 subfile. Preserve those extra zeros
+    # (beyond the standard 16-byte TIM2 tail) on export.
+    tail_pad = 0
+    last_tim2_no_tail = False
+    if subs and subs[-1][:4] == SubfileMagic.TEXTURE:
+        headers = picture_headers_any(subs[-1])
+        if headers:
+            end = headers[-1]["offset"] + headers[-1]["total_size"]
+            tail = len(subs[-1]) - end
+            if tail > 16 and not any(subs[-1][end:]):
+                tail_pad = tail - 16
+            elif tail == 0:
+                last_tim2_no_tail = True
     # Two-model containers are LOD pairs (KB2 track sections: first
     # model high LOD, second low LOD — verified by vertex counts and
     # identical bounding boxes); honour the LOD choice there only.
+    act_flags = ActDefault.FLAGS
+    act_words = None
+    if models:
+        actors = models[0][1].xvi_header.actors
+        if actors:
+            act_flags = int(actors[0].get("flags", ActDefault.FLAGS))
+            act_words = actors[0].get("words")
     if lod in ("HIGH", "LOW") and len(models) == 2:
         models = [models[0] if lod == "HIGH" else models[1]]
     for si, xvi in models:
-        root_name = "%s_sub%d" % (filename, si)
+        root_name = "%s_sub%d" % (name_token, si)
         build_xvi(xvi, root_name, textures)
         root = bpy.data.objects.get(root_name)
-        if root is not None and (",X" in template or template.startswith("X")):
-            root["xvi_sub_template"] = template
+        if root is not None:
+            if ",X" in template or template.startswith("X"):
+                root["xvi_sub_template"] = template
+            if nested_slot is not None:
+                root["xvi_nested_slot"] = nested_slot
+                root["xvi_nested_count"] = nested_count
+            if leaf_images:
+                # Preserve unused TIM2 pictures too: the game uploads every
+                # picture in the subfile, so export must not turn them into
+                # dummy textures.
+                root["xvi_tim2_images"] = ",".join(img.name for img in leaf_images)
+            if stub_map:
+                root["xvi_bare_stubs"] = ",".join(
+                    "%d:%s" % (pi, raw.hex()) for pi, raw in sorted(stub_map.items()))
+            if tail_pad:
+                root["xvi_tail_pad"] = tail_pad
+            if last_tim2_no_tail:
+                root["xvi_tim2_last_no_tail"] = 1
+            if kb3:
+                root["xvi_act_flags"] = act_flags
+            if act_words:
+                root["xvi_act_words"] = ",".join(
+                    "%08x" % (int(w) & VifMask.U32) for w in act_words)
+            root["xvi_source_name"] = filename
+
+
+def import_container(raw, filename, game_face_generation, lod="BOTH"):
+    """KB2/KB1/RBC1/KB3/TXR3 .dat container: import every 0IVX model
+    subfile, decode TIM2 subfiles to images (one per picture), and link
+    them to materials by SFC texture group/index. TXR3 car LOD sets nest
+    one container per LOD (outer CCC container); each leaf container is
+    imported with its own textures and LOD slot metadata."""
+    subs = parse_container(raw)
+    if subs is None:
+        return
+    if any(s[:4] in (SubfileMagic.MODEL, SubfileMagic.TEXTURE) for s in subs):
+        _import_leaf_container(subs, filename, filename, game_face_generation, lod)
+        return
+    leaves = [leaf for leaf in (container_leaves(raw) or [])
+              if any(s[:4] == SubfileMagic.MODEL for s in leaf)]
+    if not leaves:
+        return
+    selected = list(enumerate(leaves))
+    if lod in ("HIGH", "LOW") and len(leaves) > 1:
+        selected = [selected[0] if lod == "HIGH" else selected[-1]]
+    nested = len(selected) == len(leaves) and len(leaves) > 1
+    for original_index, leaf in selected:
+        slot = original_index if nested else None
+        name_token = "%s_lod%d" % (filename, original_index) \
+            if len(leaves) > 1 else filename
+        _import_leaf_container(
+            leaf, name_token, filename, game_face_generation, lod,
+            nested_slot=slot, nested_count=len(leaves) if nested else None)
 
 
 def import_track(folder, first, last, clear_scene, lod="BOTH"):
@@ -574,7 +737,7 @@ def import_track(folder, first, last, clear_scene, lod="BOTH"):
     models = []      # (entry, sub_index, model_bytes)
     candidates = []  # (entry, sub_index, pic_count)
     bank_bytes = {}  # (entry, sub_index) -> subfile bytes
-    for entry in range(max(0, first - 5), last + 1):
+    for entry in range(max(0, first - TrackScan.BANK_LOOKBACK), last + 1):
         path = os.path.join(folder, "%08d.dat" % entry)
         if not os.path.exists(path):
             continue
@@ -582,11 +745,11 @@ def import_track(folder, first, last, clear_scene, lod="BOTH"):
             subs = parse_container(f.read())
         if not subs:
             continue
-        has_model = any(s[:4] == b"0IVX" for s in subs)
+        has_model = any(s[:4] == SubfileMagic.MODEL for s in subs)
         if has_model and entry >= first:
             model_ord = 0
             for si, sub in enumerate(subs):
-                if sub[:4] != b"0IVX":
+                if sub[:4] != SubfileMagic.MODEL:
                     continue
                 want = (lod == "BOTH" or (lod == "HIGH" and model_ord == 0)
                         or (lod == "LOW" and model_ord == 1))
@@ -598,7 +761,7 @@ def import_track(folder, first, last, clear_scene, lod="BOTH"):
                         group_max[group] = index
         elif not has_model:
             for si, sub in enumerate(subs):
-                if sub[:4] == b"TIM2" or is_picture_stream(sub):
+                if sub[:4] == SubfileMagic.TEXTURE or is_picture_stream(sub):
                     n = len(picture_headers_any(sub))
                     if n:
                         candidates.append((entry, si, n))
@@ -656,13 +819,15 @@ def main(filepath, files, clear_scene, game_face_generation, lod="BOTH"):
         filename = os.path.basename(path_to_file)
         header = raw[:4]
 
-        subs = parse_container(raw)
-        if subs is not None and any(s[:4] in (b"0IVX", b"TIM2") for s in subs):
+        leaves = container_leaves(raw)
+        if leaves is not None and any(
+                s[:4] in (SubfileMagic.MODEL, SubfileMagic.TEXTURE)
+                for leaf in leaves for s in leaf):
             import_container(raw, filename, game_face_generation, lod=lod)
-        elif header == b"0IVX":
+        elif header == SubfileMagic.MODEL:
             xvi = XVI(BinaryReader(io.BytesIO(raw)), game_face_generation)
             build_xvi(xvi, filename)
-        elif header == b"TIM2" or is_picture_stream(raw):
+        elif header == SubfileMagic.TEXTURE or is_picture_stream(raw):
             _stash_tim2_props(make_tim2_images(raw, filename), raw)
         else:
             mdl = MDL(BinaryReader(io.BytesIO(raw)))

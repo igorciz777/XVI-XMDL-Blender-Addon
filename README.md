@@ -66,15 +66,36 @@ in-game. Untextured materials take the SFC alpha as their Alpha default.
 
 ## Kaido Battle 1 / TXR Drift support
 
-KB1 car dats keep the KB2 layout (versions, 160-byte SFC headers, `0x64`/`0x6D`
-packets, texword at `+0xc`) but register container textures differently:
-group = TIM2 ordinal + 1 (equivalently the container subfile index), and
-group 0 is never assigned from the car dat (shared/runtime textures — those
-parts import with material colour only). Strips carry no ADC joins, so
-import with **Post Kaido Battle 2 Face Generation OFF**. Export with
-**Target game = Kaido Battle 1 / TXR Drift** (KB2 packets, groups 1..N
-TIM2s, no trailing zero subfile). The importer detects KB1-style containers
-by `max(texGroup) == number of TIM2 subfiles` (`container.texture_group_mode`).
+KB1 (TXRD1) car dats keep the KB2 versions, 160-byte SFC headers, texword at
+`+0xc`, `0x64` float UVs and `0x6D` s16 normals, but differ in three areas:
+
+- **Chunks** use the TXR3-style VIF layout: first STCYCL `0x0404`, a
+  4-vector `0x6C` bbox packet whose rows 0/3 carry `0x8000|count`, the
+  per-SFC X constant (`0x30164000 | (0x80000 if flags & 0x20) |
+  (0x200000 if flags & 0x10)`), `0x412` and the winding sign
+  (`0xbf800001` for reversed strips), and slots `0x8004`/`0x8005`/`0x8006`
+  (colours `0xC007`). Chunks still end with the `0x60000000` DMA RET tag.
+- **Texture groups** are TIM2 ordinal + 1 (skipping non-TIM2 placeholder
+  subfiles); group 0 is never assigned from the car dat (shared/runtime
+  textures import with material colour only). Containers may carry 32-byte
+  or trailing zero placeholder subfiles; they round-trip verbatim.
+- **ACT/container details**: the full ACT record is preserved (KB1 fills
+  words 10/11 with `0xCCCCCCCC`, and some parts use ACT flags `1` instead
+  of `3`). Extracted KB1 dats include trailing sector-alignment zeros in
+  their last TIM2 subfile; those extra zeros are preserved on export.
+
+Strips carry no ADC joins, so import with **Post Kaido Battle 2 Face
+Generation OFF**. Export with **Target game = Kaido Battle 1 / TXR Drift**:
+KB1 chunks, groups 1..N TIM2s and no trailing zero subfile (unless the
+source template had placeholder slots). Selecting several dats of a car
+imports each under its own root; exporting all roots with **Wrap in .dat**
+writes one dat per root using each root's original filename in the
+destination folder (select a single root to export only that LOD/part).
+The importer detects KB1-style containers by
+`max(texGroup) == number of TIM2 subfiles` (`container.texture_group_mode`).
+The sample car set (five dats: 55/57-mesh LOD bodies and the 17/14/3-mesh
+parts) round-trips to identical file sizes, mesh/polygon/image counts,
+chunk layout, geometry, UVs, normals, colours, textures and ACT records.
 
 ## Tokyo Xtreme Racer 3 support
 
@@ -95,36 +116,84 @@ material for export inversion. Strips carry no ADC joins, so import with
 **Post Kaido Battle 2 Face Generation OFF** (join triangles remain, as in
 KB1). Export with **Target game = Tokyo Xtreme Racer 3**.
 
+TXR3 car LOD sets are nested containers (outer `CCC`: three inner
+`model/TIM2/exotic` containers, one per LOD). The importer flattens them
+recursively (with the **LOD** option limiting to first/last on request) and
+the exporter rebuilds the nested container when exporting all LOD roots.
+TXR3 layout details preserved on round-trip: `ACT` words 10/11 are
+`1/count` (KB2 uses `0/index-table-bytes`), `OBJ` flags keep the derived
+`0x20/0x40` bits, container headers have an extra 0x20 padding block, the
+last subfile is not padded, and `.dat` TIM2 re-encodes keep all source
+pictures (including unused ones), the 16-byte trailing zero block, T4
+128-byte CLUT padding, the 128-byte minimum image block, and each picture's
+TEX1/GS40/GS44 words.
+
 ## Kaido Battle 3 / TXR Drift 2 support
 
 KB3 (JP) / Kaido Racer 2 (EU) / TXR Drift 2 (US) car dats use the all-`00.1`
 layout: 208-byte SFC headers, textures as a bare picture stream (no TIM2
-global header), and triangle strips glued across pieces with PS2 ADC flags
-in the Y-coordinate LSB of each vertex (or in the `0x62` strip-flag byte for
-meshes without normals).
+global header), and triangle strips packed several-per-chunk (up to 50
+vertices per chunk) with PS2 ADC flags in the Y-coordinate LSB of each
+vertex (or in the `0x62` strip-flag byte / colour RGB for unlit chunks).
 
+- **Texture groups**: a dat's bare picture stream belongs to the non-zero
+  texture group its own textured SFCs reference (groups 1..4 for the LOD
+  pairs of the sample car); group 0 is shared/boot textures outside the
+  dat. The stream may contain 48-byte header-only stub pictures (shared
+  textures); these, the 16-byte trailing zero block, each picture's source
+  header size (48 vs 128), T4 CLUT size (64 or 128) and TEX1/GS words are
+  preserved on export.
+- **Chunks**: strips are repacked in order into <=50-vertex chunks; each
+  strip's first two vertices carry the ADC marker (Y LSB for lit chunks,
+  `0x62` all-`0xFF` first two chunks, `0x62` FF/FE markers for unlit/no-
+  colour chunks, or RGB 1/0 markers for unlit colour/shadow chunks), and
+  strip winding is adjusted for global vertex-index parity. UVs use `0x65`
+  s16 pairs (or `0x6D` four-short UV0+UV1 when SFC flags bit `0x80` is set,
+  preserving both UV layers), normals use `0x6A` s8, and the `0x0404`
+  STCYCL terminator is emitted only on the last chunk of an SFC. Model
+  index tables are all zero and ACT word0 is preserved from the source.
 - Import KB3 dats with **Post Kaido Battle 2 Face Generation** enabled —
   strip joins are then removed exactly as the game skips ADC triangles.
+  Select all dat files of a car to import every LOD together (each gets its
+  own root); selecting one root exports just that LOD.
 - Export with **Target game = Kaido Battle 3 / Drift 2** and a wrapped
-  container: emits the all-`00.1` layout (short-UV / byte-normal packets,
-  Y-LSB cleared, raw picture-stream textures). The 8 LOD dats of a car are
-  consecutive archive entries; export replaces one LOD dat at a time.
+  container: emits the all-`00.1` layout. If several imported roots are
+  present in the scene, export writes one dat per root using each root's
+  original filename in the destination folder. The sample car's 11 dats
+  round-trip to identical byte sizes, object/SFC/chunk counts, geometry,
+  UVs, normals, colours, texture headers/pixels and stubs.
 
 ## Racing Battle C1 GP support
 
-Racing Battle C1 GP (JP) car dats keep the KB2 layout (all-`00.1`/`00.2`
-versions, 160-byte SFC headers, texword at `+0xc`, per-group TIM2 files)
-but use post-KB2 strip packets (`0x65` s16 UVs, `0x6A` s8 normals, `0x62`
-all-`0xFF` strip flags) with ADC joins in the Y-coordinate LSB, exactly
-like KB3. Car containers also carry three 112-byte non-texture subfiles
-between the model and its TIM2s; their semantics are unknown, so they are
-preserved verbatim on export (stashed as an `xvi_sub_template` property on
-the import root empty).
+Racing Battle C1 GP (JP) car dats keep the KB2 layout (all-`00.2`
+versions, 160-byte SFC headers, texword at `+0xc`, per-group TIM2 files,
+KB2-style `0x8002`/`0x8003`/`0x8004` slots and `0x0202` first STCYCL) but
+pack several triangle strips (up to 50 vertices) into each chunk with
+post-KB2 packets: `0x65` s16 UVs (/4096), `0x6A` s8 normals, and either a
+`0x62` all-`0xFF` packet (no colours) or `0x6E` real RGBA bytes (colour
+chunks). Strip breaks use ADC bits in the Y float LSB of each strip's
+first two vertices; the trailing `0x0404` STCYCL marker appears only on
+the last chunk of each SFC. Chunks still end with `0x17` and the SFC strip
+data with the `0x60000000` DMA RET tag.
 
-- Import with **Post Kaido Battle 2 Face Generation** enabled.
+Car containers carry three 112-byte non-texture subfiles between the model
+and its TIM2s plus a 32-byte zero slot, and their ACT record has words
+10/11 = `1/objCount`. These are preserved verbatim on export; TIM2s are
+emitted one per texture group 0..N without an automatic trailing zero
+subfile, and a final TIM2 with no 16-byte zero tail stays that way.
+
+- Import with **Post Kaido Battle 2 Face Generation** enabled. Source
+  chunk strip grouping/winding is stashed per SFC material so untouched
+  SFCs re-export with identical chunk boundaries, counts and sizes; a
+  modified SFC falls back to greedy 50-vertex chunk packing.
 - Export with **Target game = Racing Battle C1 GP** and a wrapped
-  container: emits the KB2 header/TIM2 layout with RBC1 packets, Y-LSB
-  cleared (exported strips are separate chunks, so no ADC joins).
+  container. Selecting several dats of a car imports each under its own
+  root; exporting all roots with **Wrap in .dat** writes one dat per root
+  using each root's original filename in the destination folder (select a
+  single root to export only that LOD/part). The sample car set (four dats:
+  153/155/131/84-mesh LODs, 42/42/42/32 textures) round-trips to identical
+  file sizes, chunk counts/vertex counts/face flags/QWC, geometry, UVs,
+  normals, colours, ACT records and TIM2 headers/pixels.
 
 ### XMDL_F2 layout (from SLKA_251.46 decompilation)
 
@@ -165,8 +234,8 @@ File > Export > Genki XVI model file (.xvi/.dat):
 - “Wrap in KB2 .dat container” writes a `.dat` container holding the `0IVX`
   model plus TIM2 subfiles re-encoded from the materials' image textures
   (grouped by texture group, ordered by picture index, in each picture's
-  source GS format; unassigned slots are filled with 1x1 dummies). Repacking
-  into `BUILD.DAT`/`BUILD.TOC` is not handled.
+  source GS format; unassigned slots are filled with aligned 16×16 dummies).
+  Repacking into `BUILD.DAT`/`BUILD.TOC` is not handled.
 - Material texture group/index round-trip via the typed `xmdl_tex_group` /
   `xmdl_tex_index` material properties set on import. SFC header template
   words and attribute-packet presence are likewise stashed on materials at
