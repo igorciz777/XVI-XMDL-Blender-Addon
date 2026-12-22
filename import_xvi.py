@@ -67,6 +67,7 @@ def make_tim2_images(data_bytes, name):
     """One Blender image per TIM2 picture (index-aligned, None entries kept).
     Handles both TIM2 files and KB3 bare picture streams."""
     pics = decode_pictures(data_bytes)
+    headers = picture_headers_any(data_bytes)
     if not pics:
         print("Unsupported TIM2 file:", name)
     images = []
@@ -74,7 +75,13 @@ def make_tim2_images(data_bytes, name):
         if pic:
             images.append(make_image(pic, "%s_p%d" % (name, pi)))
         else:
-            print("Unsupported TIM2 picture %d in %s" % (pi, name))
+            hdr = headers[pi] if pi < len(headers) else None
+            is_stub = bool(hdr) and (hdr["image_size"] == 0
+                                     or hdr["total_size"] <= 48)
+            if is_stub:
+                print("Stub TIM2 picture %d in %s" % (pi, name))
+            else:
+                print("Unsupported TIM2 picture %d in %s" % (pi, name))
             images.append(None)
     return images
 
