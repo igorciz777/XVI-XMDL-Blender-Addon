@@ -524,6 +524,21 @@ def _kb3_convert_strip(strip, flipped, want_flip):
     return [strip[i] for i in seq]
 
 
+def _kb3_convertible_pieces(strip, flipped, want_flip):
+    """Split a strip into pieces that _kb3_convert_strip can always reverse.
+
+    Reversing every triangle of an even-length strip with >= 6 vertices
+    (even triangle count) has no realizing strip sequence, so the plain
+    conversion fails and would emit reversed winding. A 3-vertex head
+    plus the odd-length remainder (flipped flag toggled for the parity
+    shift) converts at any offset. Geometry is unchanged: the pieces
+    share the head's last edge vertices and emit the same triangles."""
+    if len(strip) >= 6 and len(strip) % 2 == 0 \
+            and bool(flipped) != bool(want_flip):
+        return [(strip[:3], flipped), (strip[1:], not flipped)]
+    return [(strip, flipped)]
+
+
 def _kb3_y_bit(y, set_bit):
     bits = struct.unpack("<I", struct.pack("<f", y))[0]
     bits = (bits | 1) if set_bit else (bits & ~1)
@@ -773,26 +788,43 @@ def _encode_rbc1_sfc(sfc):
     has_colors = any(c[3] is not None for st, _ in strips for c in st)
     groups = _rbc1_chunk_groups(strips, sfc.get("chunk_strips"),
                                 sfc.get("chunk_faces"))
+    # Parser/game strip winding is face_winding XOR local offset parity;
+    # convert each strip sequence so its oriented triangles stay identical
+    # under that winding. Even-length strips that need reversing are split
+    # first (see _kb3_convertible_pieces); the split adds 2 verts, so a
+    # chunk can overflow 50 and flush mid-group (the continuation chunk
+    # keeps the group's face flag, and pieces reconvert at the new offset).
+    chunk_list = []
+    for group, face in groups:
+        entries = []
+        for st, fl in group:
+            if not st:
+                continue
+            queue = [(st, fl)]
+            while queue:
+                pst, pfl = queue.pop(0)
+                if entries and len(entries) + len(pst) > MAX_STRIP_VERTS:
+                    chunk_list.append((entries, face))
+                    entries = []
+                want_flip = bool(face) ^ bool(len(entries) & 1)
+                pieces = _kb3_convertible_pieces(pst, pfl, want_flip)
+                if len(pieces) > 1:
+                    queue = pieces + queue
+                    continue
+                st2 = _kb3_convert_strip(pst, pfl, want_flip)
+                for vi, c in enumerate(st2):
+                    entries.append((c, vi < 2))
+        if entries:
+            chunk_list.append((entries, face))
     chunks = []
     vert_count = 0
     all_pos = []
-    for gi, (group, face) in enumerate(groups):
-        entries = []
-        offset = 0
-        for st, fl in group:
-            # Parser/game strip winding is face_winding XOR local offset
-            # parity; convert the strip sequence so its oriented triangles
-            # stay identical under that winding.
-            want_flip = bool(face) ^ bool(offset & 1)
-            st2 = _kb3_convert_strip(st, fl, want_flip)
-            for vi, c in enumerate(st2):
-                entries.append((c, vi < 2))
-            offset += len(st2)
+    for gi, (entries, face) in enumerate(chunk_list):
         vert_count += len(entries)
         all_pos += [c[0] for c, _ in entries]
         chunks.append(_encode_rbc1_chunk(
             entries, -1.0 if face else 1.0, has_uv, has_normals,
-            has_colors, gi == len(groups) - 1))
+            has_colors, gi == len(chunk_list) - 1))
     strip_data = (b"".join(chunks) + struct.pack("<I", DmaTag.RET)
                   + b"\x00" * DmaBlock.RET_PAD_BYTES)
     bbox_min, bbox_max = _bbox4(all_pos)
@@ -820,40 +852,44 @@ def _encode_kb3_sfc(sfc):
     has_normals = any(c[2] is not None for st, _ in strips for c in st)
     has_colors = any(c[3] is not None for st, _ in strips for c in st)
     uv_6d = bool(flags & SfcFlags.KB3_UV_6D) and has_uv
-    groups = []
-    cur = []
-    total = 0
+    # Pack strips into <=50-vertex chunks piece by piece. Strip winding in
+    # a chunk follows global vertex-index parity; rewritten sequences or
+    # 0x62/colour face flags reset at buffer boundaries, so every chunk
+    # starts at parity 0. Even-length strips that need reversing are split
+    # first (see _kb3_convertible_pieces); a flush can land between pieces,
+    # which is safe because the pieces are odd-length and convert at any
+    # offset parity.
+    chunk_entries = []
+    entries = []
     for st, fl in strips:
         if not st:
             continue
-        if cur and total + len(st) > MAX_STRIP_VERTS:
-            groups.append(cur)
-            cur = []
-            total = 0
-        cur.append((st, fl))
-        total += len(st)
-    if cur:
-        groups.append(cur)
+        queue = [(st, fl)]
+        while queue:
+            pst, pfl = queue.pop(0)
+            if entries and len(entries) + len(pst) > MAX_STRIP_VERTS:
+                chunk_entries.append(entries)
+                entries = []
+            # Recompute the split after any flush: the flush resets the
+            # offset parity the split decision depends on.
+            pieces = _kb3_convertible_pieces(pst, pfl, len(entries) & 1)
+            if len(pieces) > 1:
+                queue = pieces + queue
+                continue
+            st2 = _kb3_convert_strip(pst, pfl, len(entries) & 1)
+            for vi, c in enumerate(st2):
+                entries.append((c, vi < 2))
+    if entries:
+        chunk_entries.append(entries)
     chunks = []
     vert_count = 0
     all_pos = []
-    for ci, group in enumerate(groups):
-        entries = []
-        offset = 0
-        for st, fl in group:
-            # Strip winding in a chunk follows global vertex-index parity;
-            # rewritten sequences or 0x62/colour face flags reset at buffer
-            # boundaries, so every chunk starts at parity 0.
-            want = offset & 1
-            st2 = _kb3_convert_strip(st, fl, want)
-            for vi, c in enumerate(st2):
-                entries.append((c, vi < 2))
-            offset += len(st2)
+    for ci, entries in enumerate(chunk_entries):
         vert_count += len(entries)
         all_pos += [c[0] for c, _ in entries]
         chunks.append(_encode_kb3_chunk(
             entries, ci, has_uv, has_normals, has_colors, uv_6d,
-            ci == len(groups) - 1))
+            ci == len(chunk_entries) - 1))
     strip_data = (b"".join(chunks) + struct.pack("<I", DmaTag.RET)
                   + b"\x00" * DmaBlock.RET_PAD_BYTES)
     bbox_min, bbox_max = _bbox4(all_pos)
@@ -1471,14 +1507,26 @@ def _encode_image_picture(img):
     header_size = int(img.get("xmdl_header_size") or 128)
     if header_size < 48:
         header_size = 128
+    # Source palette order (stashed at import): reusing it reproduces the
+    # retail CLUT bytes, which TXR3's loader depends on (it re-arranges
+    # CLUTs during its 16x16 BITBLT parcel upload).
+    palette = None
+    raw_pal = img.get("xmdl_palette")
+    if raw_pal:
+        try:
+            pb = bytes.fromhex(str(raw_pal))
+            palette = [tuple(pb[i * 4:i * 4 + 4]) for i in range(len(pb) // 4)]
+        except (TypeError, ValueError):
+            palette = None
     try:
         seg = encode_picture(w, h, rgba, psm, tex0=tex0, tex1=tex1,
                              gs40=gs40, gs44=gs44, header_size=header_size,
-                             t4_clut_pad=0)
+                             t4_clut_pad=0, palette=palette)
     except ValueError:
         psm = PSM_T8
         seg = encode_picture(w, h, rgba, PSM_T8, tex1=tex1, gs40=gs40,
-                             gs44=gs44, header_size=header_size, t4_clut_pad=0)
+                             gs44=gs44, header_size=header_size, t4_clut_pad=0,
+                             palette=palette)
     # Some retail pictures reserve more image/CLUT bytes than the decoded
     # data needs (e.g. 128-byte minimum image block, T4 CLUT padding). Keep
     # the source allocation sizes so offsets and total sizes stay intact.

@@ -162,8 +162,8 @@ def _swizzle_positions(width, height, psm):
                         + (Tim2Swizzle.T4_NUM4_ODD_BIT if odd else 0))
                 i = (_INTERLACE4[num4]
                      + (x * Tim2Swizzle.TILE_WIDTH)
-                     % Tim2Swizzle.X_DIV16
-                     + (x // Tim2Swizzle.X_DIV16)
+                     % Tim2Swizzle.T4_X_DIV16
+                     + (x // Tim2Swizzle.T4_X_DIV16)
                      * Tim2Swizzle.INTERLACE_STRIDE + row_base)
                 xx = x + num1 * _TILE4[
                     (x // Tim2Swizzle.TILE_WIDTH) & Tim2Swizzle.T8_PAIR_MASK]
@@ -486,6 +486,25 @@ def picture_headers_any(data):
     return []
 
 
+def picture_palette(data, hdr):
+    """Decoder-logical RGBA palette of a paletted picture (alpha in the
+    decoder's 255-for-opaque convention), or None for direct pictures.
+    Stashing this at import lets export reproduce the source CLUT file
+    bytes exactly: TXR3's loader re-arranges CLUTs on upload (16x16
+    BITBLT parcel), so a re-quantized palette order garbles ingame even
+    though every other line of defence (headers, pixels, arrangement)
+    matches retail."""
+    if hdr["psm"] not in (PixelFormat.T8, PixelFormat.T4) or not hdr["clut_size"]:
+        return None
+    hs = hdr["header_size"] or Tim2Limit.DEFAULT_PICTURE_HEADER
+    start = hdr["offset"] + hs + hdr["image_size"]
+    colors = _clut_colors(data[start:start + hdr["clut_size"]])
+    if (hdr["psm"] == PixelFormat.T8 and colors
+            and not hdr["clut_type"] & Tim2ClutType.LINEAR_FLAG):
+        colors = _unshuffle_palette(colors)
+    return colors
+
+
 # ---------------------------------------------------------------------------
 # Encoding (write side, mirroring the Genki layout above)
 #
@@ -614,7 +633,8 @@ def encode_picture(width, height, rgba, psm=PixelFormat.T8,
                    gs40=Tim2Tex0.DEFAULT_GS40,
                    gs44=Tim2Tex0.DEFAULT_GS44,
                    header_size=Tim2Global.FORMAT1_PICTURE_START,
-                   t4_clut_pad=Tim2Limit.T4_DEFAULT_CLUT_PAD):
+                   t4_clut_pad=Tim2Limit.T4_DEFAULT_CLUT_PAD,
+                   palette=None):
     """Encode one TIM2 picture segment (header + image data + CLUT).
 
     rgba is row-major top-down bytes. Alpha 255 is stored as 0x80, the KB2
@@ -636,7 +656,33 @@ def encode_picture(width, height, rgba, psm=PixelFormat.T8,
                   else Tim2Limit.T4_PALETTE_ENTRIES
                   if psm == PixelFormat.T4 else 0)
     if paletted:
-        palette, indices = _palettize(rgba, npix, max_colors)
+        if palette is not None:
+            # Reuse the source palette order (see picture_palette):
+            # exact color lookups, new colors appended into free slots,
+            # full re-quantize only when the palette is exhausted.
+            pal = [bytes(c) for c in palette[:max_colors]]
+            lookup = {}
+            for i, c in enumerate(pal):
+                lookup.setdefault(c, i)
+            idxs = bytearray(npix)
+            ok = True
+            for px in range(npix):
+                c = bytes(rgba[px * 4:px * 4 + 4])
+                idx = lookup.get(c)
+                if idx is None:
+                    if len(pal) >= max_colors:
+                        ok = False
+                        break
+                    idx = len(pal)
+                    pal.append(c)
+                    lookup[c] = idx
+                idxs[px] = idx
+            if ok:
+                palette, indices = pal, bytes(idxs)
+            else:
+                palette, indices = _palettize(rgba, npix, max_colors)
+        else:
+            palette, indices = _palettize(rgba, npix, max_colors)
         if psm == PixelFormat.T8:
             img_data = indices
         else:

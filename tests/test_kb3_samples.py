@@ -128,11 +128,38 @@ def main():
     bpy.ops.object.join()
     added = len(target.data.polygons) - old_polys
     assert added > 0, added
+    # Faces whose loop normals oppose the face normal indicate reversed
+    # winding. The joined monkey must not gain any across the round-trip
+    # (even-length KB3 strips used to reverse silently: holes in-game).
+    from mathutils import Vector
+
+    def flipped_faces(obj):
+        # loop_triangles on both sides: reimported polys are triangles,
+        # and bent quads legitimately split into a half whose geometric
+        # normal opposes the smooth vertex normals.
+        mesh = obj.data
+        mesh.calc_loop_triangles()
+        rot = obj.matrix_world.to_3x3().normalized()
+        bad = 0
+        for tri in mesh.loop_triangles:
+            fn = (rot @ tri.normal).normalized()
+            ln = Vector((0.0, 0.0, 0.0))
+            for li in tri.loops:
+                ln += rot @ Vector(mesh.corner_normals[li].vector)
+            if ln.length > 1e-6 and ln.normalized().dot(fn) < 0:
+                bad += 1
+        return bad
+
+    flipped_before = flipped_faces(target)
     bpy.ops.export_scene.xvi_data(filepath=out, wrap_dat=True, target_game="KB3")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.xvi_data(filepath=out, post_kb2_face_generation=True)
     m, p, i = stats()
     assert m == 50 and p > 10963 + added - 20 and i == 4, (m, p, i)
+    host = max((o for o in bpy.context.scene.objects if o.type == 'MESH'),
+               key=lambda o: len(o.data.polygons))
+    flipped_after = flipped_faces(host)
+    assert flipped_after <= flipped_before, (flipped_before, flipped_after)
     print("KB3 MONKEY ROUNDTRIP", old_polys, "->", old_polys + added, "reimport polys", p)
     print("KB3 SAMPLE TESTS PASS")
 

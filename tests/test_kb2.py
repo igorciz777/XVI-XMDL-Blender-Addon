@@ -348,6 +348,19 @@ def test_tim2_encode():
     assert h4["clut_size"] == 128 and h4["clut_colors"] == 16, h4
     assert h4["image_size"] == 128 and h4["total_size"] % 16 == 0, h4
     assert (h4["tex1"], h4["gs40"], h4["gs44"]) == (0x1234, 4, 9), h4
+    # Stashed source palette order is reused verbatim (TXR3 ingame
+    # garbled with a re-quantized order even though pixels matched):
+    # CLUT bytes must equal the shuffle of the supplied palette, and
+    # new colours append into free slots.
+    pal = [(0, 0, 0, 0), (200, 0, 0, 255), (0, 200, 0, 255), (0, 0, 200, 255)]
+    rgba_pal = bytes([200, 0, 0, 255, 0, 0, 200, 255, 0, 200, 0, 255, 0, 0, 0, 0])
+    segp = tim2.encode_picture(2, 2, rgba_pal, tim2.PSM_T8, palette=pal)
+    stored = tim2._unshuffle_palette(
+        [(r, g, b, 128 if a == 255 else a) for r, g, b, a in pal]
+        + [(0, 0, 0, 0)] * 252)
+    clut_off = 128 + 128
+    assert segp[clut_off:clut_off + 1024] == b"".join(bytes(c) for c in stored)
+    assert list(tim2.decode_tim2(tim2.encode_tim2([segp]))[2]) == list(rgba_pal)
     # CT32 direct colour
     rgba32 = bytes([1, 2, 3, 255, 4, 5, 6, 7])
     data32 = tim2.encode_tim2([tim2.encode_picture(2, 1, rgba32, tim2.PSM_CT32)])
@@ -635,6 +648,36 @@ def test_rbc1_export_roundtrip():
     assert any(len(uv) == 2 for uv in x.texCoords[0][0])  # 0x65 UV packet
     assert any(any(v for v in n) for n in x.normals[0][0])  # 0x6A normals
     print("rbc1 export roundtrip ok")
+
+
+def test_rbc1_even_strip_reversal():
+    # Same even-strip reversal impossibility as KB3 (see
+    # test_kb3_even_strip_reversal), here through a restored chunk with
+    # face flag 1: the 6-vertex strip must split, not emit reversed.
+    _, export_xvi, _, XVI, BinaryReader = load_addon()
+    pts = [(0.0, 0.1, 0.0), (1.0, 0.1, 0.0), (0.0, 1.1, 0.0),
+           (1.0, 1.1, 0.0), (0.0, 2.1, 0.0), (1.0, 2.1, 0.0)]
+    corners = [_corner(p) for p in pts]
+    want = [tuple(pts[i] for i in t) for t in
+            export_xvi._kb3_strip_emitted(6, False)]
+    objs = [{
+        "parent": -1, "translation": (0.0, 0.0, 0.0),
+        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
+        "sfcs": [{"material": (1.0, 1.0, 1.0, 1.0), "texGroup": 0, "texIndex": 0,
+                  "textured": True, "strips": [(corners, False)],
+                  "chunk_strips": [[6]], "chunk_faces": [1]}],
+    }]
+    data = export_xvi.build_xvi(objs, layout="rbc1")
+    with contextlib.redirect_stdout(io.StringIO()):
+        x = XVI(BinaryReader(io.BytesIO(data)), True)
+    pos = x.positions[0][0]
+    got = [tuple(tuple(round(v, 4) for v in pos[i]) for i in f)
+           for f in x.faces[0][0]]
+
+    def canon(t):
+        return min(tuple(t[i:] + t[:i]) for i in range(3))
+    assert {canon(t) for t in got} == {canon(t) for t in want}, (got, want)
+    print("rbc1 even strip reversal ok")
 
 
 def test_rbc1_sample_car():
@@ -1014,6 +1057,37 @@ def test_kb3_chunk_packing():
     print("kb3 chunk packing ok")
 
 
+def test_kb3_even_strip_reversal():
+    # Reversing every triangle of an even-length strip (>= 6 verts) has no
+    # realizing strip sequence; the KB3 packer must split such strips
+    # (3-vert head + odd remainder) instead of emitting reversed winding.
+    # Regression: added monkey geometry exported to KB3 came back with
+    # flipped faces (holes in-game) for exactly these strips.
+    _, export_xvi, _, _, _ = load_addon()
+    for n in range(3, 25):
+        strip = list(range(n))
+        for flipped in (False, True):
+            want_tris = {tuple(t) for t in
+                         export_xvi._kb3_strip_emitted(n, flipped)}
+            for start_parity in (0, 1):
+                offset = start_parity
+                got = []
+                for pst, pfl in export_xvi._kb3_convertible_pieces(
+                        strip, flipped, offset & 1):
+                    want = offset & 1
+                    st2 = export_xvi._kb3_convert_strip(pst, pfl, want)
+                    emitted = export_xvi._kb3_strip_emitted(len(st2), False)
+                    if want:
+                        emitted = [tuple(reversed(t)) for t in emitted]
+                    got += [tuple(st2[i] for i in t) for t in emitted]
+                    offset += len(st2)
+                def canon(t):
+                    return min(tuple(t[i:] + t[:i]) for i in range(3))
+                assert {canon(t) for t in got} == {canon(t) for t in want_tris}, \
+                    (n, flipped, start_parity, got, want_tris)
+    print("kb3 even strip reversal ok")
+
+
 def test_kb3_popup_headlights():
     # KB3 pop-up headlights (SLUS_213.94 entry 1824): lamp OBJs store
     # their animation angle in degrees (-40.0) on car-space geometry;
@@ -1175,8 +1249,10 @@ if __name__ == "__main__":
     test_kb3_export_roundtrip()
     test_kb3_sample_car()
     test_kb3_chunk_packing()
+    test_kb3_even_strip_reversal()
     test_rbc1_car()
     test_rbc1_export_roundtrip()
+    test_rbc1_even_strip_reversal()
     test_rbc1_sample_car()
     test_kb1_car()
     test_kb1_sample_car()

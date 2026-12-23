@@ -14,7 +14,9 @@ from .format_enums import (
     TemplateStorage, Tim2Color, TrackScan, VifMask, VifScale,
 )
 from .mdl import MDL
-from .tim2 import clamp_u_transform, clamp_v_transform, decode_pictures, gs_uv_transform, is_picture_stream, picture_headers_any
+from .tim2 import (clamp_u_transform, clamp_v_transform, decode_pictures,
+                   gs_uv_transform, is_picture_stream, picture_headers_any,
+                   picture_palette)
 from .utilities.binary_reader import BinaryReader
 from .xvi import XVI
 
@@ -114,6 +116,9 @@ def _stash_tim2_props(images, data_bytes):
         img["xmdl_img_size"] = int(hdr["image_size"])
         img["xmdl_clut_size"] = int(hdr["clut_size"])
         img["xmdl_header_size"] = int(hdr["header_size"])
+        pal = picture_palette(data_bytes, hdr)
+        if pal:
+            img["xmdl_palette"] = b"".join(bytes(c) for c in pal).hex()
 
 
 def _obj_game_matrix(info):
