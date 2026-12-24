@@ -3,6 +3,7 @@
 Run: python3 tests/test_kb2.py   (from the repository root or addon dir)
 Blender itself is not needed; mathutils is stubbed.
 """
+
 import contextlib
 import io
 import math
@@ -10,6 +11,13 @@ import os
 import struct
 import sys
 import types
+
+SKIPPED = []
+
+
+def note_skip(name):
+    SKIPPED.append(name)
+    print("SKIPPED (assets missing):", name)
 
 
 class Vector(list):
@@ -33,8 +41,9 @@ def load_addon():
     import addon.container as container
     import addon.export_xvi as export_xvi
     import addon.tim2 as tim2
-    from addon.xvi import XVI
     from addon.utilities.binary_reader import BinaryReader
+    from addon.xvi import XVI
+
     return container, export_xvi, tim2, XVI, BinaryReader
 
 
@@ -48,8 +57,9 @@ def test_container():
     assert container.parse_container(b"not a container at all") is None
 
     # Nested containers (TXR3 CCC LOD sets) flatten to their leaf subfiles.
-    inner = container.build_container([b"0IVX" + b"\x00" * 100,
-                                       b"TIM2" + b"\x01" * 50], header_pad=32)
+    inner = container.build_container(
+        [b"0IVX" + b"\x00" * 100, b"TIM2" + b"\x01" * 50], header_pad=32
+    )
     outer = container.build_container([inner, inner], header_pad=32)
     leaves = container.container_leaves(outer)
     assert leaves is not None and len(leaves) == 2
@@ -64,8 +74,8 @@ def test_container():
 def _synthetic_pic(img, clut, width, height):
     pic = struct.pack("<IIIH", 48 + len(img) + len(clut), len(clut), len(img), 48)
     pic += b"\x00" * 6
-    pic += struct.pack("<HH", width, height)   # width, height at +20
-    pic += struct.pack("<Q", 0x13 << 20)        # TEX0 (PSMT8) at +24
+    pic += struct.pack("<HH", width, height)  # width, height at +20
+    pic += struct.pack("<Q", 0x13 << 20)  # TEX0 (PSMT8) at +24
     pic += b"\x00" * (48 - len(pic))
     return pic + img + clut
 
@@ -83,8 +93,13 @@ def test_tim2():
 
     # multi-picture: two pics chained by total size, count byte = 2
     pic2 = _synthetic_pic(bytes([1, 0]), clut, 2, 1)
-    data2 = (b"TIM2" + bytes([4, 0, 2, 0]) + b"\x00" * 8
-             + _synthetic_pic(img, clut, 2, 1) + pic2)
+    data2 = (
+        b"TIM2"
+        + bytes([4, 0, 2, 0])
+        + b"\x00" * 8
+        + _synthetic_pic(img, clut, 2, 1)
+        + pic2
+    )
     pics = tim2.decode_tim2_pictures(data2)
     assert len(pics) == 2, len(pics)
     assert list(pics[0][2]) == [10, 20, 30, 255, 200, 100, 50, 255]
@@ -99,7 +114,9 @@ def test_tim2():
     pic[18] = 3  # clut format: colour size 4 bytes, linear bit clear
     data3 = b"TIM2" + bytes([4, 0, 1, 0]) + b"\x00" * 8 + bytes(pic)
     grays = [p[2][i * 4] for i in range(32) for p in [tim2.decode_tim2(data3)]]
-    expect = list(range(8)) + list(range(16, 24)) + list(range(8, 16)) + list(range(24, 32))
+    expect = (
+        list(range(8)) + list(range(16, 24)) + list(range(8, 16)) + list(range(24, 32))
+    )
     assert grays == expect, grays
     print("tim2 ok (incl. multi-picture + palette permutation)")
 
@@ -107,17 +124,22 @@ def test_tim2():
 def test_tim2_multipic_real():
     container, _, tim2, _, _ = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-                          "BUILD_OUT", "00000254.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT",
+        "00000254.dat",
+    )
     if not os.path.exists(sample):
-        print("multipic real sample skipped")
+        note_skip("multipic real sample skipped")
         return
     subs = container.parse_container(open(sample, "rb").read())
     counts = [len(tim2.decode_tim2_pictures(s)) for s in subs if s[:4] == b"TIM2"]
     assert counts == [2, 42, 42, 9, 16], counts
-    ok = sum(1 for s in subs if s[:4] == b"TIM2"
-             for p in tim2.decode_tim2_pictures(s) if p)
+    ok = sum(
+        1 for s in subs if s[:4] == b"TIM2" for p in tim2.decode_tim2_pictures(s) if p
+    )
     assert ok == sum(counts), ok
     print("real multipic TIM2 ok:", counts)
 
@@ -129,35 +151,61 @@ def _corner(pos, uv=(0.0, 0.0), n=(0.0, 0.0, 1.0)):
 def test_export_roundtrip():
     _, export_xvi, _, XVI, BinaryReader = load_addon()
     # two triangles sharing an edge (a quad strip) + one separate triangle
-    a, b, c, d = _corner((0, 0, 0)), _corner((1, 0, 0)), _corner((1, 1, 0)), _corner((0, 1, 0))
+    a, b, c, d = (
+        _corner((0, 0, 0)),
+        _corner((1, 0, 0)),
+        _corner((1, 1, 0)),
+        _corner((0, 1, 0)),
+    )
     e, f = _corner((5, 5, 5)), _corner((6, 5, 5))
     corners = [a, b, c, d, e, f]
     tris = [(0, 1, 2), (0, 2, 3), (4, 5, 0)]
     strips = [([corners[i] for i in s], fl) for s, fl in export_xvi.stripify(tris)]
-    objs = [{
-        "parent": -1,
-        "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0),
-        "scale": (1.0, 1.0, 1.0),
-        "sfcs": [{
-            "material": (1.0, 1.0, 1.0, 1.0),
-            "texGroup": 0, "texIndex": 0, "textured": True,
-            "strips": strips,
-        }],
-    }]
+    objs = [
+        {
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [
+                {
+                    "material": (1.0, 1.0, 1.0, 1.0),
+                    "texGroup": 0,
+                    "texIndex": 0,
+                    "textured": True,
+                    "strips": strips,
+                }
+            ],
+        }
+    ]
     data = export_xvi.build_xvi(objs)
     xvi = XVI(BinaryReader(io.BytesIO(data)), False)
     assert len(xvi.positions) == 1 and len(xvi.positions[0]) == 1
     got_pos = xvi.positions[0][0]
+
     def canon(tri):
         rots = [tuple(tri[i:] + tri[:i]) for i in range(3)]
         return min(rots)
 
     got_tris = set()
     for t in xvi.faces[0][0]:
-        got_tris.add(canon(tuple(corners.index(c) for c in
-                           [next(cc for cc in corners if tuple(cc[0]) == tuple(got_pos[i])) for i in t])))
-    assert got_tris == set(canon(t) for t in tris), (got_tris, set(tris), xvi.faces[0][0], got_pos)
+        got_tris.add(
+            canon(
+                tuple(
+                    corners.index(c)
+                    for c in [
+                        next(cc for cc in corners if tuple(cc[0]) == tuple(got_pos[i]))
+                        for i in t
+                    ]
+                )
+            )
+        )
+    assert got_tris == set(canon(t) for t in tris), (
+        got_tris,
+        set(tris),
+        xvi.faces[0][0],
+        got_pos,
+    )
     assert xvi.faces[0][0], "no faces parsed"
     print("export roundtrip ok, strips:", [len(s) for s in strips])
 
@@ -181,7 +229,7 @@ def test_export_dma_and_header_fidelity():
     template = [0] * 40
     template[0] = 0x404A3
     template[1] = 0x8400
-    template[3] = (0x00010200 | 0xFF)  # low byte must survive too
+    template[3] = 0x00010200 | 0xFF  # low byte must survive too
     template[4:8] = [0x3F800000] * 4
     template[8:12] = [0x3F800000, 0x3F4CCCCD, 0x3E99999A, 0x3F800000]
     template[12:15] = [0x3F800000] * 3
@@ -190,18 +238,22 @@ def test_export_dma_and_header_fidelity():
     template[31] = 0xC1019622  # high-bit word (negative float bits)
     sfc = {
         "material": (1.0, 1.0, 1.0, 1.0),
-        "texGroup": 2, "texIndex": 3, "textured": True,
+        "texGroup": 2,
+        "texIndex": 3,
+        "textured": True,
         "template_full": tuple(template),
         "strips": [(corners, True)],
     }
-    objs = [{
-        "id": 0x39,
-        "parent": -1,
-        "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0),
-        "scale": (1.0, 1.0, 1.0),
-        "sfcs": [sfc],
-    }]
+    objs = [
+        {
+            "id": 0x39,
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [sfc],
+        }
+    ]
     data = export_xvi.build_xvi(objs)
     # Locate the SFC strip data: ends 16 bytes before the model's trailing pad.
     # Parse with the addon's own parser and check all preserved fields.
@@ -247,7 +299,9 @@ def test_txr3_export_format():
     template[28:32] = [3, 1, 6, 0]
     sfc = {
         "material": (1.0, 1.0, 1.0, 1.0),
-        "texGroup": 0, "texIndex": 1, "textured": True,
+        "texGroup": 0,
+        "texIndex": 1,
+        "textured": True,
         "template_full": tuple(template),
         "strips": [(corners, True)],
     }
@@ -255,41 +309,57 @@ def test_txr3_export_format():
     assert data[-16:] == struct.pack("<I", 0x60000000) + b"\x00" * 12
     dw, w1, face, vc = struct.unpack_from("<4I", data, 0xA0)
     assert face == 1 and vc == 3, (face, vc)
-    stream = data[0xA0 + 16:]
+    stream = data[0xA0 + 16 :]
     q = 0
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, u & 0xFFFF) == (1, 0x0404), hex(u)
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6C, 4, 0x8000), hex(u)
-    vals = struct.unpack_from("<16I", stream, q); q += 64
+    vals = struct.unpack_from("<16I", stream, q)
+    q += 64
     # flags 0x60128 has bit 0x20 -> X = 0x30164000 | 0x80000 = 0x301e4000
     assert vals[0] == 0x8003 and vals[12] == 0x8003, (hex(vals[0]), hex(vals[12]))
-    assert vals[1] == 0x301EC000 and vals[13] == 0x301E4000, (hex(vals[1]), hex(vals[13]))
+    assert vals[1] == 0x301EC000 and vals[13] == 0x301E4000, (
+        hex(vals[1]),
+        hex(vals[13]),
+    )
     assert vals[2] == 0x412 and vals[14] == 0x412
     assert struct.unpack("<f", struct.pack("<I", vals[3]))[0] < -1.0
     assert vals[3] == vals[15]  # winding in both marker rows
     # STCYCL + packet immediates for the attribute packets
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, u & 0xFFFF) == (1, 0x0104), hex(u)
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x68, 3, 0x8004), hex(u)
     q += 36
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x64, 3, 0x8005), hex(u)
     q += 24
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6D, 3, 0x8006), hex(u)
     q += 24
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6E, 3, 0xC007), hex(u)
 
     # TXR3 ACT words 10/11 = 1/count, and OBJ 0x20/0x40 flags preserved.
-    objs = [{
-        "id": 7, "parent": -1, "flags_extra": 0x60,
-        "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
-        "sfcs": [sfc],
-    }]
+    objs = [
+        {
+            "id": 7,
+            "parent": -1,
+            "flags_extra": 0x60,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [sfc],
+        }
+    ]
     model = export_xvi.build_xvi(objs, layout="txr3")
     unk_words = struct.unpack_from("<I", model, 44)[0] // 4
     act = struct.unpack_from("<12I", model, 48 + unk_words * 4)
@@ -298,8 +368,7 @@ def test_txr3_export_format():
     assert struct.unpack_from("<I", model, obj_off)[0] == 0x70
     # TXR3 wrapped containers use the 0x20-extra header padding and keep
     # exotic subfiles unpadded at EOF.
-    wrapped = export_xvi._wrap_with_template(
-        model, [], "M,X001122", "txr3")
+    wrapped = export_xvi._wrap_with_template(model, [], "M,X001122", "txr3")
     assert struct.unpack_from("<I", wrapped, 4)[0] == 48
     assert wrapped.endswith(bytes.fromhex("001122"))
     print("txr3 export format ok")
@@ -309,11 +378,15 @@ def test_real_kb2_sample():
     _, _, _, XVI, BinaryReader = load_addon()
     container, _, _, _, _ = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-                          "BUILD_OUT", "00001696.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT",
+        "00001696.dat",
+    )
     if not os.path.exists(sample):
-        print("real sample skipped (BUILD_OUT not found)")
+        note_skip("real sample skipped (BUILD_OUT not found)")
         return
     subs = container.parse_container(open(sample, "rb").read())
     assert subs and subs[0][:4] == b"0IVX"
@@ -342,8 +415,14 @@ def test_tim2_encode():
     # T4 CLUT reserves 128 bytes (64 colour bytes + 64 zero padding), and
     # the picture header keeps TEX1/GS words verbatim.
     seg4 = tim2.encode_picture(
-        4, 4, bytes([255, 0, 0, 255, 0, 255, 0, 255] * 8), tim2.PSM_T4,
-        tex1=0x1234, gs40=4, gs44=9)
+        4,
+        4,
+        bytes([255, 0, 0, 255, 0, 255, 0, 255] * 8),
+        tim2.PSM_T4,
+        tex1=0x1234,
+        gs40=4,
+        gs44=9,
+    )
     h4 = tim2.picture_headers(tim2.encode_tim2([seg4]))[0]
     assert h4["clut_size"] == 128 and h4["clut_colors"] == 16, h4
     assert h4["image_size"] == 128 and h4["total_size"] % 16 == 0, h4
@@ -356,10 +435,10 @@ def test_tim2_encode():
     rgba_pal = bytes([200, 0, 0, 255, 0, 0, 200, 255, 0, 200, 0, 255, 0, 0, 0, 0])
     segp = tim2.encode_picture(2, 2, rgba_pal, tim2.PSM_T8, palette=pal)
     stored = tim2._unshuffle_palette(
-        [(r, g, b, 128 if a == 255 else a) for r, g, b, a in pal]
-        + [(0, 0, 0, 0)] * 252)
+        [(r, g, b, 128 if a == 255 else a) for r, g, b, a in pal] + [(0, 0, 0, 0)] * 252
+    )
     clut_off = 128 + 128
-    assert segp[clut_off:clut_off + 1024] == b"".join(bytes(c) for c in stored)
+    assert segp[clut_off : clut_off + 1024] == b"".join(bytes(c) for c in stored)
     assert list(tim2.decode_tim2(tim2.encode_tim2([segp]))[2]) == list(rgba_pal)
     # CT32 direct colour
     rgba32 = bytes([1, 2, 3, 255, 4, 5, 6, 7])
@@ -372,14 +451,22 @@ def test_tim2_encode():
     many = tim2.encode_tim2([seg] * 300)
     assert len(tim2.decode_tim2_pictures(many)) == 300
     # >256 colours exercises the median-cut quantizer (dims must survive)
-    big = b"".join(bytes(((p * 7) & 255, ((p >> 3) * 11) & 255, (p * 29) & 255, 255))
-                    for p in range(4096))
-    pic = tim2.decode_tim2(tim2.encode_tim2([tim2.encode_picture(64, 64, big, tim2.PSM_T8)]))
+    big = b"".join(
+        bytes(((p * 7) & 255, ((p >> 3) * 11) & 255, (p * 29) & 255, 255))
+        for p in range(4096)
+    )
+    pic = tim2.decode_tim2(
+        tim2.encode_tim2([tim2.encode_picture(64, 64, big, tim2.PSM_T8)])
+    )
     assert pic[:2] == (64, 64) and len(pic[2]) == 64 * 64 * 4
     # Median-cut must not produce an empty box when one colour dominates
     # and sorts last in its box (regression: ZeroDivisionError).
-    counts = {bytes([10, 0, 0, 255]): 1, bytes([20, 0, 0, 255]): 1,
-              bytes([30, 0, 0, 255]): 1, bytes([250, 0, 0, 255]): 1000}
+    counts = {
+        bytes([10, 0, 0, 255]): 1,
+        bytes([20, 0, 0, 255]): 1,
+        bytes([30, 0, 0, 255]): 1,
+        bytes([250, 0, 0, 255]): 1000,
+    }
     pal = tim2._median_cut_palette(counts, 256)
     assert 1 <= len(pal) <= 4, pal
     print("tim2 encode ok")
@@ -396,11 +483,15 @@ def test_tex_slot_sanitize():
 def test_tim2_encode_real():
     container, _, tim2, _, _ = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-                          "BUILD_OUT", "00001000.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT",
+        "00001000.dat",
+    )
     if not os.path.exists(sample):
-        print("real tim2 encode skipped")
+        note_skip("real tim2 encode skipped")
         return
     subs = container.parse_container(open(sample, "rb").read())
     for s in subs:
@@ -408,9 +499,19 @@ def test_tim2_encode_real():
             continue
         hdrs = tim2.picture_headers(s)
         pics = tim2.decode_tim2_pictures(s)
-        segs = [tim2.encode_picture(w, h, rgba, hdr["psm"], tex0=hdr["tex0"],
-                                    tex1=hdr["tex1"], gs40=hdr["gs40"], gs44=hdr["gs44"])
-                for (w, h, rgba), hdr in zip(pics, hdrs)]
+        segs = [
+            tim2.encode_picture(
+                w,
+                h,
+                rgba,
+                hdr["psm"],
+                tex0=hdr["tex0"],
+                tex1=hdr["tex1"],
+                gs40=hdr["gs40"],
+                gs44=hdr["gs44"],
+            )
+            for (w, h, rgba), hdr in zip(pics, hdrs)
+        ]
         again = tim2.decode_tim2_pictures(tim2.encode_tim2(segs))
         assert len(again) == len(pics)
         for p1, p2 in zip(pics, again):
@@ -422,18 +523,41 @@ def test_sfc_template():
     _, export_xvi, _, XVI, BinaryReader = load_addon()
     a, b, c = _corner((0, 0, 0)), _corner((1, 0, 0)), _corner((0, 1, 0))
     corners = [a, b, c]
-    strips = [([corners[i] for i in s], fl) for s, fl in export_xvi.stripify([(0, 1, 2)])]
+    strips = [
+        ([corners[i] for i in s], fl) for s, fl in export_xvi.stripify([(0, 1, 2)])
+    ]
     template = (0x40128, 0x8000, 50, 0x3C, 0x0A, 0x7FC00A, 0x7FC, 0x50000, 0x3F800000)
-    objs = [{
-        "parent": -1, "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
-        "sfcs": [{"material": (1.0, 1.0, 1.0, 1.0), "texGroup": 2, "texIndex": 0,
-                  "textured": True, "template": template, "strips": strips}],
-    }]
+    objs = [
+        {
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [
+                {
+                    "material": (1.0, 1.0, 1.0, 1.0),
+                    "texGroup": 2,
+                    "texIndex": 0,
+                    "textured": True,
+                    "template": template,
+                    "strips": strips,
+                }
+            ],
+        }
+    ]
     xvi = XVI(BinaryReader(io.BytesIO(export_xvi.build_xvi(objs))), False)
     words = xvi.sfcInfo[0][0]["headerWords"]
-    got = (words[0], words[1], words[15], words[16], words[18],
-           words[20], words[21], words[22], words[26])
+    got = (
+        words[0],
+        words[1],
+        words[15],
+        words[16],
+        words[18],
+        words[20],
+        words[21],
+        words[22],
+        words[26],
+    )
     assert got == template, ([hex(w) for w in got], [hex(w) for w in template])
     print("sfc template ok")
 
@@ -449,10 +573,12 @@ def test_tim2_bare_stream():
     assert hdr["psm"] == tim2.PSM_T8 and (hdr["width"], hdr["height"]) == (2, 2)
     assert not tim2.is_picture_stream(b"0IVX" + b"\x00" * 200)
     assert not tim2.is_picture_stream(tim2.encode_tim2([stream]))  # TIM2 magic excluded
+
     # GS-buffer UV normalization: non-pow2 pictures scale up to the pow2
     # buffer (RBC1 320px pic in a 512 buffer -> file UVs span 0..0.625).
     def _tex0(tw, th):
         return (tw << 26) | (th << 30)
+
     assert tim2.gs_uv_transform(_tex0(9, 9), 320, 320) == (1.6, 1.6, 0.0, 0.0)
     assert tim2.gs_uv_transform(_tex0(8, 8), 192, 256) == (256 / 192, 1.0, 0.0, 0.0)
     assert tim2.gs_uv_transform(_tex0(7, 7), 128, 128) == (1.0, 1.0, 0.0, 0.0)
@@ -460,25 +586,29 @@ def test_tim2_bare_stream():
     # RBC1 rear-bumper pics declare TH one past pow2ceil(height): the
     # picture occupies the buffer's second half (file V in [0.5, 1.0]).
     assert tim2.gs_uv_transform(_tex0(8, 7), 256, 64) == (1.0, 2.0, 0.0, 0.5)
+
     # Per-SFC GS CLAMP V window (words 20/21): MINV/MAXV at bits 24/34.
     def _clamp(minv, maxv):
         return (minv << 24) & 0xFFFFFFFF, (maxv << 2) & 0xFFFFFFFF
-    w20, w21 = _clamp(48, 63)   # TXR3 mesh60: 16px pic in 64 buffer at 48
+
+    w20, w21 = _clamp(48, 63)  # TXR3 mesh60: 16px pic in 64 buffer at 48
     assert tim2.clamp_v_transform(w20, w21, 16) == (4.0, 0.75)
-    w20, w21 = _clamp(0, 15)    # full-height window
+    w20, w21 = _clamp(0, 15)  # full-height window
     assert tim2.clamp_v_transform(w20, w21, 16) == (1.0, 0.0)
-    w20, w21 = _clamp(0, 511)   # KB1 template words: height != picH -> None
+    w20, w21 = _clamp(0, 511)  # KB1 template words: height != picH -> None
     assert tim2.clamp_v_transform(w20, w21, 128) is None
     assert tim2.clamp_v_transform(0, 0, 16) is None
+
     # U clamp: MINU at bits [13:4], MAXU at [23:14] (TXR3 FUN_0013bc20).
     def _clampu(minu, maxu):
         v = (minu << 4) | (maxu << 14)
         return v & 0xFFFFFFFF, (v >> 32) & 0xFFFFFFFF
+
     w20, w21 = _clampu(64, 127)  # TXR3 mesh60: 64px pic in 128 buffer at 64
     assert tim2.clamp_u_transform(w20, w21, 64) == (2.0, 0.5)
-    w20, w21 = _clampu(0, 255)   # window at texel 0 -> no transform
+    w20, w21 = _clampu(0, 255)  # window at texel 0 -> no transform
     assert tim2.clamp_u_transform(w20, w21, 256) is None
-    w20, w21 = _clampu(64, 95)   # window 32 == picW, buffer pow2ceil(96)=128
+    w20, w21 = _clampu(64, 95)  # window 32 == picW, buffer pow2ceil(96)=128
     assert tim2.clamp_u_transform(w20, w21, 32) == (4.0, 0.5)
     print("tim2 bare stream ok")
 
@@ -486,23 +616,33 @@ def test_tim2_bare_stream():
 def test_kb3_car():
     container, _, tim2, XVI, BinaryReader = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "SLUS_213.94.Tokyo Xtreme Racer DRIFT 2 (KB3)",
-                          "BUILD_OUT", "00000042.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "SLUS_213.94.Tokyo Xtreme Racer DRIFT 2 (KB3)",
+        "BUILD_OUT",
+        "00000042.dat",
+    )
     if not os.path.exists(sample):
-        print("kb3 car sample skipped")
+        note_skip("kb3 car sample skipped")
         return
     subs = container.parse_container(open(sample, "rb").read())
     assert subs[0][:4] == b"0IVX" and tim2.is_picture_stream(subs[1])
     pics = tim2.decode_pictures(subs[1])
     assert len(pics) == 7
     assert [p[:2] if p else None for p in pics] == [
-        (512, 512), None, None, (128, 128), (256, 256), None, (128, 128)]
+        (512, 512),
+        None,
+        None,
+        (128, 128),
+        (256, 256),
+        None,
+        (128, 128),
+    ]
     x = XVI(BinaryReader(io.BytesIO(subs[0])), True)
     assert len(x.positions) == 43
     assert sum(len(m) for m in x.positions) == 50
-    # ADC segmentation counts (legacy Y-LSB / 0x62 flag methods, verified
-    # against authored normals: 1117/1117 facing-consistent on SFC0)
+    # ADC segmentation face counts
     assert len(x.faces[0][0]) == 1117, len(x.faces[0][0])
     assert len(x.faces[0][6]) == 201, len(x.faces[0][6])
     assert x.sfcInfo[15][0]["texIndex"] == 6
@@ -520,39 +660,60 @@ def test_kb3_car():
 
 def test_kb3_export_roundtrip():
     _, export_xvi, _, XVI, BinaryReader = load_addon()
-    corners = [((0, 0, 0), (0.0, 0.0), (0.0, 0.0, 1.0), None),
-               ((1, 0, 0), (0.75, 0.25), (0.0, 1.0, 0.0), None),
-               ((0, 1, 0), (0.5, 1.0), (1.0, 0.0, 0.0), None)]
-    strips = [([corners[i] for i in s], fl) for s, fl in export_xvi.stripify([(0, 1, 2)])]
+    corners = [
+        ((0, 0, 0), (0.0, 0.0), (0.0, 0.0, 1.0), None),
+        ((1, 0, 0), (0.75, 0.25), (0.0, 1.0, 0.0), None),
+        ((0, 1, 0), (0.5, 1.0), (1.0, 0.0, 0.0), None),
+    ]
+    strips = [
+        ([corners[i] for i in s], fl) for s, fl in export_xvi.stripify([(0, 1, 2)])
+    ]
     words = [0] * 44
     words[0] = 0x450
     words[17] = (6 << 16) | 0x100
     words[30] = 0x3C
     words[32] = 0x98
     words[36] = 0x5040B
-    objs = [{
-        "parent": -1, "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
-        "sfcs": [{"material": (1.0, 1.0, 1.0, 1.0), "texGroup": 0, "texIndex": 6,
-                  "textured": True, "template_full": tuple(words), "strips": strips}],
-    }]
+    objs = [
+        {
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [
+                {
+                    "material": (1.0, 1.0, 1.0, 1.0),
+                    "texGroup": 0,
+                    "texIndex": 6,
+                    "textured": True,
+                    "template_full": tuple(words),
+                    "strips": strips,
+                }
+            ],
+        }
+    ]
     data = export_xvi.build_xvi(objs, layout="kb3")
     x = XVI(BinaryReader(io.BytesIO(data)), True)
     assert x.xvi_header.xmdl_version == "00.1" and x.xvi_header.norm_version == "00.1"
     assert len(x.faces[0][0]) == 1, x.faces[0][0]
     # UVs must survive as KB3 s16 pairs (0x6D) and normals as s8 (0x6A);
     # wrong packet codes read back as garbage floats / zero normals.
-    got_uvs = sorted(tuple(round(v, 3) for v in uv)
-                     for uv in x.texCoords[0][0] if len(uv) == 2)
+    got_uvs = sorted(
+        tuple(round(v, 3) for v in uv) for uv in x.texCoords[0][0] if len(uv) == 2
+    )
     assert got_uvs == [(0.0, 0.0), (0.5, 1.0), (0.75, 0.25)], got_uvs
     got_normals = sorted(tuple(round(v, 3) for v in n) for n in x.normals[0][0])
-    assert got_normals == [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)], got_normals
+    assert got_normals == [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)], (
+        got_normals
+    )
     hw = x.sfcInfo[0][0]["headerWords"]
     assert len(hw) == 52 and hw[0] == 0x450, [hex(w) for w in hw[:44]]
     # With a template, the SFC's texGroup wins over the template group
     # byte (here 0, not the template's 1); the index is patched in.
     assert hw[17] == (6 << 16), hex(hw[17])
-    assert hw[40] == 3 and hw[41] == 1, hw[40:44]  # vertCount, chunkCount at KB3 offsets
+    assert hw[40] == 3 and hw[41] == 1, hw[
+        40:44
+    ]  # vertCount, chunkCount at KB3 offsets
     assert x.sfcInfo[0][0]["texIndex"] == 6 and x.sfcInfo[0][0]["texGroup"] == 0
     # Without a template (hand-made scene), textured SFCs are fabricated
     # as group 1 (the car dat's own bare picture stream).
@@ -569,11 +730,15 @@ def test_rbc1_car():
     # strip joins, so import with post_kb2_face_generation=True.
     container, _, tim2, XVI, BinaryReader = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "SLPM_658.97.Racing Battle - C1 Grand Prix (RBC1GP)",
-                          "BUILD_OUT", "00001010.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "SLPM_658.97.Racing Battle - C1 Grand Prix (RBC1GP)",
+        "BUILD_OUT",
+        "00001010.dat",
+    )
     if not os.path.exists(sample):
-        print("rbc1 car sample skipped")
+        note_skip("rbc1 car sample skipped")
         return
     subs = container.parse_container(open(sample, "rb").read())
     # [model, 3x 112B exotic tables, TIM2 group0, zero32, TIM2 group1, zero16]
@@ -585,27 +750,32 @@ def test_rbc1_car():
     assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2"
     assert len(x.positions) == 106
     assert sum(len(m) for m in x.positions) == 171
-    assert all(len(sf["headerWords"]) == 40
-               for m in x.sfcInfo for sf in m)  # 160B KB2-style headers
+    assert all(
+        len(sf["headerWords"]) == 40 for m in x.sfcInfo for sf in m
+    )  # 160B KB2-style headers
     # Texture slots fit the two TIM2 groups (0: pics 0-8, 1: pics 0-30);
     # untextured SFCs carry group/index 0.
     for m in x.sfcInfo:
         for sf in m:
             if sf["textured"]:
-                assert (sf["texIndex"] <= 8 if sf["texGroup"] == 0
-                        else sf["texIndex"] <= 30), sf
+                assert (
+                    sf["texIndex"] <= 8 if sf["texGroup"] == 0 else sf["texIndex"] <= 30
+                ), sf
             else:
                 assert sf["texGroup"] == 0 and sf["texIndex"] == 0, sf
-    # ADC-Y segmentation (legacy method): verified counts + facing score
-    # against authored normals (18382 ok / 84 bad on this car; the 84 are
-    # concentrated in OBJ22 SFC1, whose early chunks are authored with
-    # winding opposite to their normals regardless of the bbox sign).
+    # ADC-Y segmentation face count
     assert len(x.faces[1][0]) == 932, len(x.faces[1][0])
+
     def _sub(a, b):
         return [a[k] - b[k] for k in range(3)]
+
     def _cross(a, b):
-        return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0]]
+        return [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+
     ok = bad = 0
     for oi, mm in enumerate(x.faces):
         for si, tris in enumerate(mm):
@@ -625,13 +795,26 @@ def test_rbc1_car():
 def test_rbc1_export_roundtrip():
     _, export_xvi, _, XVI, BinaryReader = load_addon()
     corners = [_corner((0, 0.1, 0)), _corner((1, 0.1, 0)), _corner((0, 1.1, 0))]
-    strips = [([corners[i] for i in s], fl) for s, fl in export_xvi.stripify([(0, 1, 2)])]
-    objs = [{
-        "parent": -1, "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
-        "sfcs": [{"material": (1.0, 1.0, 1.0, 1.0), "texGroup": 1, "texIndex": 12,
-                  "textured": True, "strips": strips}],
-    }]
+    strips = [
+        ([corners[i] for i in s], fl) for s, fl in export_xvi.stripify([(0, 1, 2)])
+    ]
+    objs = [
+        {
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [
+                {
+                    "material": (1.0, 1.0, 1.0, 1.0),
+                    "texGroup": 1,
+                    "texIndex": 12,
+                    "textured": True,
+                    "strips": strips,
+                }
+            ],
+        }
+    ]
     data = export_xvi.build_xvi(objs, layout="rbc1")
     x = XVI(BinaryReader(io.BytesIO(data)), True)
     assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2"
@@ -640,8 +823,9 @@ def test_rbc1_export_roundtrip():
     assert x.sfcInfo[0][0]["texGroup"] == 1 and x.sfcInfo[0][0]["texIndex"] == 12
     # RBC1 packs strips with ADC joins in Y LSB: the first two vertices of
     # the strip carry the marker bit, later vertices have it cleared.
-    ybits = [struct.unpack("<I", struct.pack("<f", p[1]))[0] & 1
-             for p in x.positions[0][0]]
+    ybits = [
+        struct.unpack("<I", struct.pack("<f", p[1]))[0] & 1 for p in x.positions[0][0]
+    ]
     assert ybits == [1, 1, 0], ybits
     assert x.sfcInfo[0][0]["chunkStripLengths"] == [[3]]
     assert x.sfcInfo[0][0]["chunkFaceFlags"] == [0]
@@ -655,27 +839,44 @@ def test_rbc1_even_strip_reversal():
     # test_kb3_even_strip_reversal), here through a restored chunk with
     # face flag 1: the 6-vertex strip must split, not emit reversed.
     _, export_xvi, _, XVI, BinaryReader = load_addon()
-    pts = [(0.0, 0.1, 0.0), (1.0, 0.1, 0.0), (0.0, 1.1, 0.0),
-           (1.0, 1.1, 0.0), (0.0, 2.1, 0.0), (1.0, 2.1, 0.0)]
+    pts = [
+        (0.0, 0.1, 0.0),
+        (1.0, 0.1, 0.0),
+        (0.0, 1.1, 0.0),
+        (1.0, 1.1, 0.0),
+        (0.0, 2.1, 0.0),
+        (1.0, 2.1, 0.0),
+    ]
     corners = [_corner(p) for p in pts]
-    want = [tuple(pts[i] for i in t) for t in
-            export_xvi._kb3_strip_emitted(6, False)]
-    objs = [{
-        "parent": -1, "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
-        "sfcs": [{"material": (1.0, 1.0, 1.0, 1.0), "texGroup": 0, "texIndex": 0,
-                  "textured": True, "strips": [(corners, False)],
-                  "chunk_strips": [[6]], "chunk_faces": [1]}],
-    }]
+    want = [tuple(pts[i] for i in t) for t in export_xvi._kb3_strip_emitted(6, False)]
+    objs = [
+        {
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [
+                {
+                    "material": (1.0, 1.0, 1.0, 1.0),
+                    "texGroup": 0,
+                    "texIndex": 0,
+                    "textured": True,
+                    "strips": [(corners, False)],
+                    "chunk_strips": [[6]],
+                    "chunk_faces": [1],
+                }
+            ],
+        }
+    ]
     data = export_xvi.build_xvi(objs, layout="rbc1")
     with contextlib.redirect_stdout(io.StringIO()):
         x = XVI(BinaryReader(io.BytesIO(data)), True)
     pos = x.positions[0][0]
-    got = [tuple(tuple(round(v, 4) for v in pos[i]) for i in f)
-           for f in x.faces[0][0]]
+    got = [tuple(tuple(round(v, 4) for v in pos[i]) for i in f) for f in x.faces[0][0]]
 
     def canon(t):
         return min(tuple(t[i:] + t[:i]) for i in range(3))
+
     assert {canon(t) for t in got} == {canon(t) for t in want}, (got, want)
     print("rbc1 even strip reversal ok")
 
@@ -690,7 +891,7 @@ def test_rbc1_sample_car():
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     sample_dir = os.path.join(root, "txr-models-sample", "rbc1gp")
     if not os.path.isdir(sample_dir):
-        print("rbc1 car sample skipped")
+        note_skip("rbc1 car sample skipped")
         return
     expected = {
         "00001014.dat": (116, 153, 21445, 42, 1074, 3),
@@ -702,16 +903,19 @@ def test_rbc1_sample_car():
         raw = open(os.path.join(sample_dir, fn), "rb").read()
         subs = container.parse_container(raw)
         assert subs and subs[0][:4] == b"0IVX", fn
-        tags = ["M" if s[:4] == b"0IVX" else
-                "T" if s[:4] == b"TIM2" else
-                "X%d" % len(s) for s in subs]
+        tags = [
+            "M" if s[:4] == b"0IVX" else "T" if s[:4] == b"TIM2" else "X%d" % len(s)
+            for s in subs
+        ]
         if fn == "00001017.dat":
             assert tags == ["M", "X112", "X112", "X112", "T", "X32", "T", "X16"], tags
         else:
             assert tags == ["M", "X112", "X112", "X112", "T", "X32", "T", "T"], tags
         with contextlib.redirect_stdout(io.StringIO()):
             x = XVI(BinaryReader(io.BytesIO(subs[0])), True)
-        assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2", fn
+        assert (
+            x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2"
+        ), fn
         assert len(x.positions) == objs and len(x.objInfo) == objs, fn
         assert sum(len(m) for m in x.positions) == sfcs, fn
         assert sum(len(f) for m in x.faces for f in m) == tris, fn
@@ -750,11 +954,15 @@ def test_kb1_car():
     # slot lookup and per-group UV/artwork correspondence.
     container, _, tim2, XVI, BinaryReader = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "SLUS_212.36.Tokyo Xtreme Racer - Drift (KB1)",
-                          "BUILD_OUT", "00004999.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "SLUS_212.36.Tokyo Xtreme Racer - Drift (KB1)",
+        "BUILD_OUT",
+        "00004999.dat",
+    )
     if not os.path.exists(sample):
-        print("kb1 car sample skipped")
+        note_skip("kb1 car sample skipped")
         return
     subs = container.parse_container(open(sample, "rb").read())
     assert [s[:4] for s in subs] == [b"0IVX", b"TIM2", b"TIM2", b"TIM2"]
@@ -764,7 +972,9 @@ def test_kb1_car():
     assert len(x.positions) == 63
     assert sum(len(m) for m in x.positions) == 67
     assert all(len(sf["headerWords"]) == 40 for m in x.sfcInfo for sf in m)
-    groups = sorted(set(sf["texGroup"] for m in x.sfcInfo for sf in m if sf["textured"]))
+    groups = sorted(
+        set(sf["texGroup"] for m in x.sfcInfo for sf in m if sf["textured"])
+    )
     assert groups == [0, 1, 2, 3], groups
     # (2,1) exists -> group 2's TIM2 is the one with 2 pictures (subfile 2)
     assert x.sfcInfo[1][7]["texGroup"] == 2 and x.sfcInfo[1][7]["texIndex"] == 1
@@ -785,7 +995,7 @@ def test_kb1_sample_car():
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     sample_dir = os.path.join(root, "txr-models-sample", "txrd1-kb1")
     if not os.path.isdir(sample_dir):
-        print("kb1 car sample skipped")
+        note_skip("kb1 car sample skipped")
         return
     expected = {
         "00004494.dat": (62, 55, 7059, 4, 3, [1, 2, 3]),
@@ -801,24 +1011,39 @@ def test_kb1_sample_car():
         assert len(raw) % 2048 == 0, fn
         if fn in ("00004496.dat", "00004497.dat", "00004498.dat"):
             assert [s[:4] for s in subs] == [
-                b"0IVX", b"\x00\x00\x00\x00", b"TIM2", b"\x00\x00\x00\x00"], fn
+                b"0IVX",
+                b"\x00\x00\x00\x00",
+                b"TIM2",
+                b"\x00\x00\x00\x00",
+            ], fn
             assert len(subs[1]) == 32 and not any(subs[3]), fn
         else:
             assert [s[:4] for s in subs] == [b"0IVX", b"TIM2", b"TIM2", b"TIM2"], fn
         with contextlib.redirect_stdout(io.StringIO()):
             x = XVI(BinaryReader(io.BytesIO(subs[0])), False)
-        assert x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2", fn
+        assert (
+            x.xvi_header.xmdl_version == "00.2" and x.xvi_header.norm_version == "00.2"
+        ), fn
         assert len(x.positions) == objs and len(x.objInfo) == objs, fn
         assert sum(len(m) for m in x.positions) == sfcs, fn
         assert sum(len(f) for m in x.faces for f in m) == tris, fn
         assert all(len(sf["headerWords"]) == 40 for m in x.sfcInfo for sf in m), fn
-        used_groups = sorted(set(sf["texGroup"] for m in x.sfcInfo for sf in m
-                                 if sf["textured"] and sf["texGroup"]))
+        used_groups = sorted(
+            set(
+                sf["texGroup"]
+                for m in x.sfcInfo
+                for sf in m
+                if sf["textured"] and sf["texGroup"]
+            )
+        )
         assert used_groups == groups, (fn, used_groups)
         assert container.texture_group_mode(subs, max(groups)) == "subfile", fn
         act = x.actors[0]["words"]
         assert act[0] == act_flags and act[4] == objs, (fn, act)
-        assert act[6] == 2 and act[10] == 0xCCCCCCCC and act[11] == 0xCCCCCCCC, (fn, act)
+        assert act[6] == 2 and act[10] == 0xCCCCCCCC and act[11] == 0xCCCCCCCC, (
+            fn,
+            act,
+        )
         pics = sum(len(tim2.decode_tim2_pictures(s)) for s in subs if s[:4] == b"TIM2")
         assert pics == images, (fn, pics, images)
         # Every source KB1 chunk starts with STCYCL 0x0404 and a 4-vector
@@ -832,7 +1057,7 @@ def test_kb1_sample_car():
             if not (w3 & 0xFFFF):
                 p += 0x50
                 continue
-            sc, = struct.unpack_from("<I", subs[0], p + 0x5C)
+            (sc,) = struct.unpack_from("<I", subs[0], p + 0x5C)
             p += 0x80
             for _ in range(sc):
                 hw = struct.unpack_from("<40I", subs[0], p)
@@ -841,12 +1066,16 @@ def test_kb1_sample_car():
                 for _ in range(nch):
                     w0, _, _, _ = struct.unpack_from("<4I", subs[0], p)
                     q = (w0 & 0x7FFF) * (w0 >> 24)
-                    data = subs[0][p:p + 16 + q]
+                    data = subs[0][p : p + 16 + q]
                     # 4-byte packet words: cmd=byte3, num=byte2, imm=u16
-                    u0, = struct.unpack_from("<I", data, 16)
-                    u1, = struct.unpack_from("<I", data, 20)
+                    (u0,) = struct.unpack_from("<I", data, 16)
+                    (u1,) = struct.unpack_from("<I", data, 20)
                     assert (u0 >> 24, u0 & 0xFFFF) == (1, 0x0404), (fn, hex(u0))
-                    assert (u1 >> 24, (u1 >> 16) & 0xFF, u1 & 0xFFFF) == (0x6C, 4, 0x8000), (fn, hex(u1))
+                    assert (u1 >> 24, (u1 >> 16) & 0xFF, u1 & 0xFFFF) == (
+                        0x6C,
+                        4,
+                        0x8000,
+                    ), (fn, hex(u1))
                     checked += 1
                     p += 16 + q
                 p += 16
@@ -868,7 +1097,9 @@ def test_kb1_export_format():
     template[28:32] = [3, 1, 6, 0]
     sfc = {
         "material": (1.0, 1.0, 1.0, 1.0),
-        "texGroup": 1, "texIndex": 2, "textured": True,
+        "texGroup": 1,
+        "texIndex": 2,
+        "textured": True,
         "template_full": tuple(template),
         "strips": [(corners, True)],
     }
@@ -876,39 +1107,52 @@ def test_kb1_export_format():
     assert data[-16:] == struct.pack("<I", 0x60000000) + b"\x00" * 12
     dw, w1, face, vc = struct.unpack_from("<4I", data, 0xA0)
     assert face == 1 and vc == 3, (face, vc)
-    stream = data[0xA0 + 16:]
-    u, = struct.unpack_from("<I", stream, 0)
+    stream = data[0xA0 + 16 :]
+    (u,) = struct.unpack_from("<I", stream, 0)
     assert (u >> 24, u & 0xFFFF) == (1, 0x0404), hex(u)
-    u, = struct.unpack_from("<I", stream, 4)
+    (u,) = struct.unpack_from("<I", stream, 4)
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6C, 4, 0x8000), hex(u)
     vals = struct.unpack_from("<16I", stream, 8)
     # flags 0x60028 has bit 0x20 -> X = 0x30164000 | 0x80000.
     assert vals[0] == 0x8003 and vals[12] == 0x8003, (hex(vals[0]), hex(vals[12]))
-    assert vals[1] == 0x301EC000 and vals[13] == 0x301E4000, (hex(vals[1]), hex(vals[13]))
+    assert vals[1] == 0x301EC000 and vals[13] == 0x301E4000, (
+        hex(vals[1]),
+        hex(vals[13]),
+    )
     assert struct.unpack("<f", struct.pack("<I", vals[3]))[0] < -1.0
     q = 8 + 64
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, u & 0xFFFF) == (1, 0x0104), hex(u)
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x68, 3, 0x8004), hex(u)
     q += 36
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x64, 3, 0x8005), hex(u)
     q += 24
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6D, 3, 0x8006), hex(u)
     q += 24
-    u, = struct.unpack_from("<I", stream, q); q += 4
+    (u,) = struct.unpack_from("<I", stream, q)
+    q += 4
     assert (u >> 24, (u >> 16) & 0xFF, u & 0xFFFF) == (0x6E, 3, 0xC007), hex(u)
 
     # Full ACT record preserved (KB1 0xCCCCCCCC fillers), obj count patched.
     act_template = [1, 0, 0, 0, 99, 0, 2, 0, 0, 0, 0xCCCCCCCC, 0xCCCCCCCC]
-    objs = [{
-        "id": 7, "parent": -1, "flags_extra": 0x60,
-        "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0),
-        "sfcs": [sfc],
-    }]
+    objs = [
+        {
+            "id": 7,
+            "parent": -1,
+            "flags_extra": 0x60,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [sfc],
+        }
+    ]
     model = export_xvi.build_xvi(objs, layout="kb1", meta={"act_words": act_template})
     unk_words = struct.unpack_from("<I", model, 44)[0] // 4
     act = struct.unpack_from("<12I", model, 48 + unk_words * 4)
@@ -927,14 +1171,18 @@ def test_txr3_car():
     # packets (TXR3 slot immediates), one TIM2 with 115 pictures and
     # group-0 global indices. Light-part SFCs carry GS CLAMP V windows
     # (words 20/21) offset in a taller buffer (mesh 60: MINV=48/MAXV=63
-    # for a 16px picture) — see tim2.clamp_v_transform.
+    # for a 16px picture) - see tim2.clamp_v_transform.
     container, _, tim2, XVI, BinaryReader = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "SLUS_208.31.Tokyo Xtreme Racer 3 (SB01)",
-                          "BUILD_OUT", "00000169.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "SLUS_208.31.Tokyo Xtreme Racer 3 (SB01)",
+        "BUILD_OUT",
+        "00000169.dat",
+    )
     if not os.path.exists(sample):
-        print("txr3 car sample skipped")
+        note_skip("txr3 car sample skipped")
         return
     subs = container.parse_container(open(sample, "rb").read())
     assert subs[0][:4] == b"0IVX" and subs[1][:4] == b"TIM2"
@@ -949,13 +1197,19 @@ def test_txr3_car():
     # and mesh 60's transform is the (4.0, 0.75) light-part case.
     sf60 = x.sfcInfo[60][0]
     w = sf60["headerWords"]
-    assert tim2.clamp_v_transform(w[20], w[21], pics[sf60["texIndex"]][1]) == (4.0, 0.75)
+    assert tim2.clamp_v_transform(w[20], w[21], pics[sf60["texIndex"]][1]) == (
+        4.0,
+        0.75,
+    )
     for oi, mm in enumerate(x.sfcInfo):
         for si, sf in enumerate(mm):
             if not sf["textured"]:
                 continue
             w = sf["headerWords"]
-            assert tim2.clamp_v_transform(w[20], w[21], pics[sf["texIndex"]][1]) is not None, (oi, si)
+            assert (
+                tim2.clamp_v_transform(w[20], w[21], pics[sf["texIndex"]][1])
+                is not None
+            ), (oi, si)
     print("txr3 car ok")
 
 
@@ -973,14 +1227,19 @@ def test_kb3_sample_car():
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     sample_dir = os.path.join(root, "txr-models-sample", "txrd2-kr2-kb3")
     if not os.path.isdir(sample_dir):
-        print("kb3 sample dir skipped")
+        note_skip("kb3 sample dir skipped")
         return
     expected = {
-        "00000042.dat": (43, 50, 10963), "00000043.dat": (43, 50, 10699),
-        "00000044.dat": (43, 51, 8187), "00000045.dat": (43, 51, 7996),
-        "00000046.dat": (41, 49, 5065), "00000047.dat": (41, 49, 4865),
-        "00000048.dat": (7, 15, 1638), "00000049.dat": (7, 14, 1468),
-        "00000050.dat": (1, 2, 141), "00000051.dat": (1, 2, 141),
+        "00000042.dat": (43, 50, 10963),
+        "00000043.dat": (43, 50, 10699),
+        "00000044.dat": (43, 51, 8187),
+        "00000045.dat": (43, 51, 7996),
+        "00000046.dat": (41, 49, 5065),
+        "00000047.dat": (41, 49, 4865),
+        "00000048.dat": (7, 15, 1638),
+        "00000049.dat": (7, 14, 1468),
+        "00000050.dat": (1, 2, 141),
+        "00000051.dat": (1, 2, 141),
         "00000052.dat": (22, 9, 371),
     }
     for fn, (objs, sfcs, tris) in expected.items():
@@ -996,11 +1255,21 @@ def test_kb3_sample_car():
         assert sum(len(f) for m in x.faces for f in m) == tris, fn
         assert all(len(sf["headerWords"]) == 52 for m in x.sfcInfo for sf in m), fn
     # Stub pictures in the bare stream (48-byte header-only slots).
-    subs42 = container.parse_container(open(os.path.join(sample_dir, "00000042.dat"), "rb").read())
+    subs42 = container.parse_container(
+        open(os.path.join(sample_dir, "00000042.dat"), "rb").read()
+    )
     hdrs = tim2.picture_headers_bare(subs42[1])
-    assert len(hdrs) == 7 and [h["total_size"] <= 48 for h in hdrs] == [False, True, True, False, False, True, False]
+    assert len(hdrs) == 7 and [h["total_size"] <= 48 for h in hdrs] == [
+        False,
+        True,
+        True,
+        False,
+        False,
+        True,
+        False,
+    ]
     assert hdrs[6]["header_size"] == 48 and hdrs[6]["clut_size"] == 64
-    assert export_xvi._kb3_flags({"template_full": _kb3_template(0x4d0)}) == 0x4d0
+    assert export_xvi._kb3_flags({"template_full": _kb3_template(0x4D0)}) == 0x4D0
     print("kb3 sample car ok")
 
 
@@ -1011,25 +1280,85 @@ def test_kb3_chunk_packing():
         return (pos, uv, nrm, col, 32767, raw, uv2)
 
     corners = [
-        c((0.0, 0.0, 0.0), (0.1, 0.2), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.01, 0.02)),
-        c((1.0, 0.0, 0.0), (0.3, 0.4), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.03, 0.04)),
-        c((0.0, 1.0, 0.0), (0.5, 0.6), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.05, 0.06)),
-        c((1.0, 1.0, 0.0), (0.7, 0.8), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.07, 0.08)),
-        c((2.0, 0.0, 0.0), (0.2, 0.1), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.09, 0.10)),
-        c((3.0, 0.0, 0.0), (0.4, 0.3), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.11, 0.12)),
-        c((2.0, 1.0, 0.0), (0.6, 0.5), (0.0, 0.0, 1.0), None, (1, -2, 127), (0.13, 0.14)),
+        c(
+            (0.0, 0.0, 0.0),
+            (0.1, 0.2),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.01, 0.02),
+        ),
+        c(
+            (1.0, 0.0, 0.0),
+            (0.3, 0.4),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.03, 0.04),
+        ),
+        c(
+            (0.0, 1.0, 0.0),
+            (0.5, 0.6),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.05, 0.06),
+        ),
+        c(
+            (1.0, 1.0, 0.0),
+            (0.7, 0.8),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.07, 0.08),
+        ),
+        c(
+            (2.0, 0.0, 0.0),
+            (0.2, 0.1),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.09, 0.10),
+        ),
+        c(
+            (3.0, 0.0, 0.0),
+            (0.4, 0.3),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.11, 0.12),
+        ),
+        c(
+            (2.0, 1.0, 0.0),
+            (0.6, 0.5),
+            (0.0, 0.0, 1.0),
+            None,
+            (1, -2, 127),
+            (0.13, 0.14),
+        ),
     ]
-    strips = [([corners[0], corners[1], corners[2], corners[3]], False),
-              ([corners[4], corners[5], corners[6]], True)]
+    strips = [
+        ([corners[0], corners[1], corners[2], corners[3]], False),
+        ([corners[4], corners[5], corners[6]], True),
+    ]
     sfc = {
-        "material": (1.0, 1.0, 1.0, 1.0), "texGroup": 1, "texIndex": 0,
-        "textured": True, "template_full": _kb3_template(0x4d0),
+        "material": (1.0, 1.0, 1.0, 1.0),
+        "texGroup": 1,
+        "texIndex": 0,
+        "textured": True,
+        "template_full": _kb3_template(0x4D0),
         "strips": strips,
     }
-    objs = [{
-        "id": 0, "parent": -1, "translation": (0.0, 0.0, 0.0),
-        "rotation": (0.0, 0.0, 0.0), "scale": (1.0, 1.0, 1.0), "sfcs": [sfc],
-    }]
+    objs = [
+        {
+            "id": 0,
+            "parent": -1,
+            "translation": (0.0, 0.0, 0.0),
+            "rotation": (0.0, 0.0, 0.0),
+            "scale": (1.0, 1.0, 1.0),
+            "sfcs": [sfc],
+        }
+    ]
     data = export_xvi.build_xvi(objs, layout="kb3")
     unk_words = struct.unpack_from("<I", data, 44)[0] // 4
     act = struct.unpack_from("<12I", data, 48 + unk_words * 4)
@@ -1042,8 +1371,15 @@ def test_kb3_chunk_packing():
     assert hw[40] == 7 and hw[41] == 1, (hw[40], hw[41])
     # UV2 survives via the 4-short 0x6D packet (bit 0x80 in SFC flags).
     uvs = sorted(tuple(round(v, 3) for v in uv) for uv in x.texCoords2[0][0])
-    assert uvs == [(0.01, 0.02), (0.03, 0.04), (0.05, 0.06), (0.07, 0.08),
-                   (0.09, 0.10), (0.11, 0.12), (0.13, 0.14)], uvs
+    assert uvs == [
+        (0.01, 0.02),
+        (0.03, 0.04),
+        (0.05, 0.06),
+        (0.07, 0.08),
+        (0.09, 0.10),
+        (0.11, 0.12),
+        (0.13, 0.14),
+    ], uvs
 
     # No-normal, no-colour KB3 chunks use the 0x62 FF/FF+FE marker pattern.
     sfc2 = dict(sfc)
@@ -1067,13 +1403,13 @@ def test_kb3_even_strip_reversal():
     for n in range(3, 25):
         strip = list(range(n))
         for flipped in (False, True):
-            want_tris = {tuple(t) for t in
-                         export_xvi._kb3_strip_emitted(n, flipped)}
+            want_tris = {tuple(t) for t in export_xvi._kb3_strip_emitted(n, flipped)}
             for start_parity in (0, 1):
                 offset = start_parity
                 got = []
                 for pst, pfl in export_xvi._kb3_convertible_pieces(
-                        strip, flipped, offset & 1):
+                    strip, flipped, offset & 1
+                ):
                     want = offset & 1
                     st2 = export_xvi._kb3_convert_strip(pst, pfl, want)
                     emitted = export_xvi._kb3_strip_emitted(len(st2), False)
@@ -1081,10 +1417,17 @@ def test_kb3_even_strip_reversal():
                         emitted = [tuple(reversed(t)) for t in emitted]
                     got += [tuple(st2[i] for i in t) for t in emitted]
                     offset += len(st2)
+
                 def canon(t):
                     return min(tuple(t[i:] + t[:i]) for i in range(3))
-                assert {canon(t) for t in got} == {canon(t) for t in want_tris}, \
-                    (n, flipped, start_parity, got, want_tris)
+
+                assert {canon(t) for t in got} == {canon(t) for t in want_tris}, (
+                    n,
+                    flipped,
+                    start_parity,
+                    got,
+                    want_tris,
+                )
     print("kb3 even strip reversal ok")
 
 
@@ -1096,16 +1439,22 @@ def test_kb3_popup_headlights():
     # must be preserved.
     container, _, _, XVI, BinaryReader = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "SLUS_213.94.Tokyo Xtreme Racer DRIFT 2 (KB3)",
-                          "BUILD_OUT", "00001824.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "SLUS_213.94.Tokyo Xtreme Racer DRIFT 2 (KB3)",
+        "BUILD_OUT",
+        "00001824.dat",
+    )
     if os.path.exists(sample):
         subs = container.parse_container(open(sample, "rb").read())
         x = XVI(BinaryReader(io.BytesIO(subs[0])), True)
         assert len(x.objInfo) == 46
         for oi in (41, 42, 43, 44):
-            assert all(abs(r) < 1e-3 for r in x.objInfo[oi]["rotation"]), \
-                (oi, x.objInfo[oi]["rotation"])
+            assert all(abs(r) < 1e-3 for r in x.objInfo[oi]["rotation"]), (
+                oi,
+                x.objInfo[oi]["rotation"],
+            )
         # Raw degree angles are kept for verbatim KB3 export restore.
         assert abs(x.objInfo[41]["rotationRaw"][2] - 40.0) < 0.01
         assert abs(x.objInfo[43]["rotationRaw"][2] + 40.0) < 0.01
@@ -1114,14 +1463,20 @@ def test_kb3_popup_headlights():
         assert abs(x.objInfo[41]["translation"][0] - 1.566) < 0.01
         print("kb3 popup headlights ok")
     else:
-        print("kb3 popup sample skipped")
-    sample2 = os.path.join(root, "game-dumps",
-                           "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-                           "BUILD_OUT", "00001182.dat")
+        note_skip("kb3 popup sample skipped")
+    sample2 = os.path.join(
+        root,
+        "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT",
+        "00001182.dat",
+    )
     if os.path.exists(sample2):
         subs = container.parse_container(open(sample2, "rb").read())
         x = XVI(BinaryReader(io.BytesIO(subs[0])), False)
-        assert abs(x.objInfo[4]["rotation"][2] - 1.2217) < 0.01, x.objInfo[4]["rotation"]
+        assert abs(x.objInfo[4]["rotation"][2] - 1.2217) < 0.01, x.objInfo[4][
+            "rotation"
+        ]
         print("kb2 popup rotation preserved ok")
 
 
@@ -1142,31 +1497,34 @@ def test_texture_group_mode():
 
 
 def test_track_banks():
-    # KB2 course sections carry no textures; banks are separate dats.
-    # Verified mappings (group maxima over each whole course vs bank
-    # picture counts): Haruna 5359..5593 (g0 max 99 -> 5357 sub0's 100
-    # pics; g1 max 66 -> 5427 sub3's 67 pics, decoys 6/43 rejected),
-    # next course 5599..5833 (g1 max 65 -> 5667's 66), block at 9327
-    # (g0 max 149 -> 9330 sub0's 150; g1 max 25 -> 9331 sub3's 26).
+    # Bank resolution cases from three scanned courses (group maxima
+    # vs bank picture counts).
     container, _, _, _, _ = load_addon()
     r = container.resolve_track_banks
-    assert r({0: 99, 1: 66},
-             [(5357, 0, 100), (5357, 2, 6), (5358, 3, 43), (5427, 3, 67)]) == \
-        {0: (5357, 0, 100), 1: (5427, 3, 67)}
-    assert r({0: 99, 1: 65}, [(5597, 0, 100), (5667, 3, 66)]) == \
-        {0: (5597, 0, 100), 1: (5667, 3, 66)}
-    assert r({0: 149, 1: 25},
-             [(9330, 0, 150), (9330, 2, 6), (9331, 3, 26)]) == \
-        {0: (9330, 0, 150), 1: (9331, 3, 26)}
+    assert r(
+        {0: 99, 1: 66}, [(5357, 0, 100), (5357, 2, 6), (5358, 3, 43), (5427, 3, 67)]
+    ) == {0: (5357, 0, 100), 1: (5427, 3, 67)}
+    assert r({0: 99, 1: 65}, [(5597, 0, 100), (5667, 3, 66)]) == {
+        0: (5597, 0, 100),
+        1: (5667, 3, 66),
+    }
+    assert r({0: 149, 1: 25}, [(9330, 0, 150), (9330, 2, 6), (9331, 3, 26)]) == {
+        0: (9330, 0, 150),
+        1: (9331, 3, 26),
+    }
     assert r({0: 99}, [(5357, 0, 100)]) == {0: (5357, 0, 100)}
     assert r({2: 50}, [(5357, 0, 100)]) == {2: (5357, 0, 100)}
     assert r({0: 200}, [(5357, 0, 100)]) == {}
     # Header-only refs walk on a real Haruna section (5359 sub0: 15
     # textured SFCs, all group 0, indices 0..98).
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-                          "BUILD_OUT", "00005359.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT",
+        "00005359.dat",
+    )
     if os.path.exists(sample):
         subs = container.parse_container(open(sample, "rb").read())
         refs = container.track_texture_refs(subs[0])
@@ -1174,7 +1532,7 @@ def test_track_banks():
         assert all(g == 0 for g, _ in refs) and max(i for _, i in refs) == 98, refs
         print("track banks ok (incl. real 5359 refs)")
     else:
-        print("track banks ok (real sample skipped)")
+        note_skip("track banks ok (real sample skipped)")
 
 
 def test_swizzled_pictures():
@@ -1183,12 +1541,16 @@ def test_swizzled_pictures():
     # table and check the gated decode route restores it exactly.
     _, _, tim2, _, _ = load_addon()
     w = h = 32
-    rgba = bytes(v for y in range(h) for x in range(w)
-                 for v in ((x * 7 + y * 13) % 256,) * 3 + (255,))
+    rgba = bytes(
+        v
+        for y in range(h)
+        for x in range(w)
+        for v in ((x * 7 + y * 13) % 256,) * 3 + (255,)
+    )
     seg = bytearray(tim2.encode_picture(w, h, rgba, tim2.PSM_T8))
     pos = tim2._swizzle_positions(w, h, tim2.PSM_T8)
-    img = bytes(seg[128:128 + w * h])
-    seg[128:128 + w * h] = bytes(img[pos[s]] for s in range(w * h))
+    img = bytes(seg[128 : 128 + w * h])
+    seg[128 : 128 + w * h] = bytes(img[pos[s]] for s in range(w * h))
     seg[16] = 48  # PictFormat: T8 swizzled
     dec = tim2.decode_tim2_pictures(tim2.encode_tim2([bytes(seg)]))
     assert dec[0][2] == rgba
@@ -1201,29 +1563,43 @@ def test_swizzled_pictures():
     # pure black/white squares after de-swizzling.
     container, _, _, _, _ = load_addon()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sample = os.path.join(root, "game-dumps",
-                          "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-                          "BUILD_OUT", "00005357.dat")
+    sample = os.path.join(
+        root,
+        "game-dumps",
+        "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+        "BUILD_OUT",
+        "00005357.dat",
+    )
     if os.path.exists(sample):
         subs = container.parse_container(open(sample, "rb").read())
         _, _, rgba23 = tim2.decode_tim2_pictures(subs[0])[23]
 
         def px(x, y):
             o = (y * 256 + x) * 4
-            return tuple(rgba23[o:o + 4])
+            return tuple(rgba23[o : o + 4])
+
         assert px(8, 100) == (255, 255, 255, 255), px(8, 100)
         assert px(24, 100) == (0, 0, 0, 255), px(24, 100)
         # Real OMP sign pic 33 (5427 sub3, 128x64 T4): yellow letter
         # stroke vs black counter/background and white border.
-        subs1 = container.parse_container(open(os.path.join(
-            root, "game-dumps",
-            "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
-            "BUILD_OUT", "00005427.dat"), "rb").read())
+        subs1 = container.parse_container(
+            open(
+                os.path.join(
+                    root,
+                    "game-dumps",
+                    "Kaido Battle 2 - Chain Reaction (Korea) (KB2)",
+                    "BUILD_OUT",
+                    "00005427.dat",
+                ),
+                "rb",
+            ).read()
+        )
         _, _, rgba33 = tim2.decode_tim2_pictures(subs1[3])[33]
 
         def px33(x, y):
             o = (y * 128 + x) * 4
-            return tuple(rgba33[o:o + 4])
+            return tuple(rgba33[o : o + 4])
+
         assert px33(64, 32) == (243, 237, 20, 255), px33(64, 32)
         assert px33(32, 32) == (0, 0, 0, 255), px33(32, 32)
         assert px33(8, 8) == (255, 255, 255, 255), px33(8, 8)
@@ -1262,4 +1638,11 @@ if __name__ == "__main__":
     test_texture_group_mode()
     test_track_banks()
     test_swizzled_pictures()
+    if SKIPPED:
+        print(
+            "WARNING: %d real-sample checks skipped (assets missing): %s"
+            % (len(SKIPPED), ", ".join(SKIPPED))
+        )
+        if os.environ.get("XVI_STRICT_SAMPLES") == "1":
+            raise SystemExit(1)
     print("ALL OK")

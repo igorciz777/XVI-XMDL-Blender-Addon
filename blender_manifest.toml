@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "xvi_xmdl"
-version = "1.6.17"
+version = "1.7.0"
 name = "Import/Export XVI XMDL"
 tagline = "Import and export models from Genki PS2 games"
 maintainer = "GreenTrafficLight (original), igorciz777 (fork)"

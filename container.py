@@ -9,8 +9,13 @@ only thing a reader may rely on (header padding size varies).
 
 import struct
 
-from .format_enums import (ChunkHeader, ContainerLimit, SeekOrigin,
-                           SubfileMagic, TextureGroupMode)
+from .format_enums import (
+    ChunkHeader,
+    ContainerLimit,
+    SeekOrigin,
+    SubfileMagic,
+    TextureGroupMode,
+)
 
 
 def parse_container(data):
@@ -18,21 +23,20 @@ def parse_container(data):
     if len(data) < ContainerLimit.MIN_BYTES:
         return None
     count = struct.unpack_from("<I", data, 0)[0]
-    header_end = (ContainerLimit.COUNT_BYTES
-                  + ContainerLimit.OFFSET_BYTES * count)
-    if (count == 0 or count > ContainerLimit.MAX_SUBFILES
-            or header_end > len(data)):
+    header_end = ContainerLimit.COUNT_BYTES + ContainerLimit.OFFSET_BYTES * count
+    if count == 0 or count > ContainerLimit.MAX_SUBFILES or header_end > len(data):
         return None
     offsets = struct.unpack_from("<%dI" % count, data, ContainerLimit.COUNT_BYTES)
-    if (offsets[0] < header_end
-            or offsets[-1] >= len(data)):
+    if offsets[0] < header_end or offsets[-1] >= len(data):
         return None
     if any(offsets[i] >= offsets[i + 1] for i in range(count - 1)):
         return None
     if any(o % ContainerLimit.ALIGNMENT for o in offsets):
         return None
-    return [data[offsets[i]:offsets[i + 1] if i + 1 < count else len(data)]
-            for i in range(count)]
+    return [
+        data[offsets[i] : offsets[i + 1] if i + 1 < count else len(data)]
+        for i in range(count)
+    ]
 
 
 def texture_group_mode(subs, max_group):
@@ -56,16 +60,9 @@ def texture_group_mode(subs, max_group):
     return TextureGroupMode.ORDINAL
 
 
-# Scan basis (2026-12, header-only walk of both dump sets, car-like dats =
-# single model subfile >100KB with TIM2 subs): KB2 1164 cars never reach
-# max_group == tim2_count (1163 sit at count-1); KB1's 661 split into 609
-# subfile-class cars at max == count and 52 all-group-0 dats (e.g. entries
-# 5474+, single TIM2, every textured SFC group 0) that read as ordinal.
-# The rule above separates the two classes on every scanned car; its known
-# limit is a hypothetical KB1 car whose highest TIM2 no textured SFC
-# references (max == count-1 with group 0 present) — no such file exists in
-# the dumps, and a min-group signal was rejected (14 KB2 cars have
-# min_group >= 1, 3 of them without the usual trailing zero subfile).
+# Basis: header-walked scan of both dump sets - KB2 cars never reach
+# max_group == tim2_count; KB1's split into subfile-class (max == count)
+# and all-group-0 dats (which read as ordinal).
 
 
 def resolve_track_banks(group_max_index, candidates):
@@ -117,15 +114,21 @@ def track_texture_refs(model_bytes):
                 start = br.tell()
                 word0 = _struct.unpack_from("<I", model_bytes, start)[0]
                 qwc = word0 & ChunkHeader.QWC_MASK
-                br.seek(qwc * (word0 >> ChunkHeader.SIZE_SHIFT)
-                        + start + ChunkHeader.HEADER_BYTES, 0)
+                br.seek(
+                    qwc * (word0 >> ChunkHeader.SIZE_SHIFT)
+                    + start
+                    + ChunkHeader.HEADER_BYTES,
+                    0,
+                )
             br.seek(ChunkHeader.HEADER_BYTES, SeekOrigin.CURRENT)
     return refs
 
 
-def container_leaves(data):
+def container_leaves(data, _depth=0):
     """Flatten a container (possibly nested, e.g. TXR3 CCC LOD sets) to its
     leaf subfile lists. Returns None if data is not a container tree."""
+    if _depth > ContainerLimit.MAX_NEST_DEPTH:
+        return None
     subs = parse_container(data)
     if subs is None:
         return None
@@ -133,7 +136,7 @@ def container_leaves(data):
         return [subs]
     leaves = []
     for sub in subs:
-        inner = container_leaves(sub)
+        inner = container_leaves(sub, _depth + 1)
         if inner is None:
             return None
         leaves.extend(inner)
@@ -146,17 +149,16 @@ def build_container(subfiles, header_pad=ContainerLimit.HEADER_PAD_KB2):
     is not padded: offsets only need to align the starts of following
     subfiles, and retail trailing subfiles keep their exact length."""
     count = len(subfiles)
-    header_bytes = (ContainerLimit.COUNT_BYTES
-                    + ContainerLimit.OFFSET_BYTES * count)
-    header_size = ((header_bytes + ContainerLimit.ALIGN_MASK)
-                   & ~ContainerLimit.ALIGN_MASK) + header_pad
+    header_bytes = ContainerLimit.COUNT_BYTES + ContainerLimit.OFFSET_BYTES * count
+    header_size = (
+        (header_bytes + ContainerLimit.ALIGN_MASK) & ~ContainerLimit.ALIGN_MASK
+    ) + header_pad
     offsets = []
     pos = header_size
     for i, sub in enumerate(subfiles):
         offsets.append(pos)
         if i + 1 < count:
-            pos += ((len(sub) + ContainerLimit.ALIGN_MASK)
-                    & ~ContainerLimit.ALIGN_MASK)
+            pos += (len(sub) + ContainerLimit.ALIGN_MASK) & ~ContainerLimit.ALIGN_MASK
         else:
             pos += len(sub)
     out = bytearray()
@@ -167,7 +169,8 @@ def build_container(subfiles, header_pad=ContainerLimit.HEADER_PAD_KB2):
     for i, sub in enumerate(subfiles):
         out += sub
         if i + 1 < count:
-            out += b"\x00" * ((ContainerLimit.ALIGNMENT - len(sub)
-                                % ContainerLimit.ALIGNMENT)
-                               % ContainerLimit.ALIGNMENT)
+            out += b"\x00" * (
+                (ContainerLimit.ALIGNMENT - len(sub) % ContainerLimit.ALIGNMENT)
+                % ContainerLimit.ALIGNMENT
+            )
     return bytes(out)

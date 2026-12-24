@@ -316,6 +316,7 @@ class ContainerLimit(IntEnum):
     HEADER_ALIGN_MASK = 0xF
     HEADER_PAD_KB2 = 16
     HEADER_PAD_TXR3 = 32
+    MAX_NEST_DEPTH = 8
 
 
 class TextureGroupMode(str, Enum):
