@@ -10,7 +10,7 @@ import traceback
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        IntProperty, IntVectorProperty, StringProperty)
-from bpy.types import Context, Menu, Operator
+from bpy.types import Context, Menu, Operator, Panel
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 
@@ -153,6 +153,110 @@ class ExportXVI(Operator, ExportHelper):
         return {'FINISHED'}
 
 
+_PSM_NAMES = {0x00: "CT32", 0x01: "CT24", 0x02: "CT16", 0x03: "CT16S",
+              0x13: "T8", 0x14: "T4"}
+
+
+class MaterialPanel(Panel):
+    """Texture slot + SFC template status for the active material."""
+    bl_idname = "XVI_PT_material"
+    bl_label = "Genki XMDL"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'material'
+
+    @classmethod
+    def poll(cls, context):
+        return context.material is not None
+
+    def draw(self, context):
+        layout = self.layout
+        mat = context.material
+        layout.prop(mat, "xmdl_tex_group")
+        layout.prop(mat, "xmdl_tex_index")
+        grp = mat.xmdl_tex_group
+        idxs = [img.get("xmdl_tex_index") for img in bpy.data.images
+                if img.get("xmdl_tex_group") == grp
+                and img.get("xmdl_tex_index") is not None]
+        nxt = (max(idxs) + 1) if idxs else 0
+        layout.label(text="Next free index in group %d: %d (%d pictures)"
+                          % (grp, nxt, len(idxs)))
+        layout.prop(mat, "xmdl_packet_mask", text="Packet mask (-1 = auto)")
+        mask = mat.xmdl_packet_mask
+        if mask < 0:
+            layout.label(text="Packets: derived from mesh on export")
+        else:
+            bits = []
+            for bit, name in ((1, "UV"), (2, "Normals"), (4, "Colors")):
+                bits.append("%s %s" % (name, "on" if mask & bit else "off"))
+            layout.label(text="Packets: " + ", ".join(bits))
+        tmpl = mat.xmdl_sfc_words
+        leg = mat.xmdl_sfc_template
+        layout.label(text="SFC template full: %s, legacy: %s"
+                          % ("yes" if tmpl[0] >= 0 else "no",
+                             "yes" if leg[0] >= 0 else "no"))
+        if mat.get("xmdl_uv_sx") is not None or mat.get("xmdl_uv_sy") is not None:
+            layout.label(text="CLAMP UV: sx=%s ox=%s sy=%s oy=%s" % (
+                mat.get("xmdl_uv_sx"), mat.get("xmdl_uv_ox"),
+                mat.get("xmdl_uv_sy"), mat.get("xmdl_uv_oy")))
+        if mat.get("xmdl_chunk_strips"):
+            layout.label(text="Source chunk layout stashed (RBC1/KB3)")
+        img = None
+        if mat.node_tree:
+            for node in mat.node_tree.nodes:
+                if node.type == 'TEX_IMAGE' and node.image is not None:
+                    img = node.image
+                    break
+        layout.label(text="Texture:")
+        if img is None:
+            layout.label(text="  (no texture image node)")
+            return
+        layout.prop(img, "xmdl_psm", text="TIM2 PSM (-1 = auto)")
+        psm = img.xmdl_psm
+        layout.label(text="  Format: %s" % _PSM_NAMES.get(psm, "auto/unknown"))
+        layout.label(text="  TEX0 %s  TEX1 %s" % (img.get("xmdl_tex0"),
+                                                  img.get("xmdl_tex1")))
+        layout.label(text="  Picture: %sx%s, image %s B, CLUT %s B" % (
+            img.get("xmdl_pic_w"), img.get("xmdl_pic_h"),
+            img.get("xmdl_img_size"), img.get("xmdl_clut_size")))
+        layout.label(text="  Palette order stashed: %s, has alpha: %s" % (
+            "yes" if img.get("xmdl_palette") else "no",
+            "yes" if img.get("xmdl_has_alpha") else "no"))
+
+
+class ObjectPanel(Panel):
+    """OBJ id/flags for the active object (imported parts keep their ids)."""
+    bl_idname = "XVI_PT_object"
+    bl_label = "Genki XMDL OBJ"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'object'
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type in ('MESH', 'EMPTY')
+
+    def draw(self, context):
+        layout = self.layout
+        obj = context.object
+        if obj.get("xmdl_obj_id") is not None:
+            layout.prop(obj, '["xmdl_obj_id"]', text="OBJ user id")
+        else:
+            layout.label(text="OBJ user id: (new object, assigned on export)")
+        if obj.get("xmdl_obj_flags") is not None:
+            layout.label(text="OBJ flags extra: 0x%02x" % int(obj["xmdl_obj_flags"]))
+        if obj.get("xmdl_raw_rotation"):
+            layout.label(text="KB3 raw rotation stashed (popup degrees)")
+        if obj.get("xvi_import_root"):
+            layout.label(text="Synthetic import root (dropped on export)")
+        if obj.get("xvi_source_name"):
+            layout.label(text="Source file: %s" % obj["xvi_source_name"])
+        if obj.get("xvi_nested_slot") is not None:
+            layout.label(text="Nested LOD slot: %s" % obj["xvi_nested_slot"])
+        if obj.get("xvi_sub_template"):
+            layout.label(text="Container subfile template stashed")
+
+
 def menu_func_import(self: Menu, context: Context) -> None:
     self.layout.operator(ImportXVI.bl_idname, text="Genki XVI model file (.xvi/.dat)")
 
@@ -161,7 +265,7 @@ def menu_func_export(self: Menu, context: Context) -> None:
     self.layout.operator(ExportXVI.bl_idname, text="Genki XVI model file (.xvi/.dat)")
 
 
-classes = (ImportXVI, ExportXVI)
+classes = (ImportXVI, ExportXVI, MaterialPanel, ObjectPanel)
 
 
 def register() -> None:

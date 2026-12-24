@@ -1500,6 +1500,8 @@ def _encode_image_picture(img):
         except (TypeError, ValueError):
             tex0 = None
         tex1 = _stashed_hex_prop(img, "xmdl_tex1", Tim2Tex0.DEFAULT_TEX1)
+    if tex1 is None:
+        tex1 = Tim2Tex0.DEFAULT_TEX1
     if not isinstance(tex0, int) or not 0 <= tex0 < 1 << 64:
         tex0 = None
     gs40 = _stashed_hex_prop(img, "xmdl_gs40", 0)
